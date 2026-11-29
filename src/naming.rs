@@ -7,10 +7,10 @@ use anyhow::{anyhow, bail, Context};
 use ed25519_dalek::VerifyingKey;
 use fs2::FileExt;
 use rand::{rngs::OsRng, RngCore};
+use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::BufReader;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -738,26 +738,21 @@ where
 }
 
 fn server_tls_config(cert_path: &Path, key_path: &Path) -> anyhow::Result<TlsAcceptor> {
-    let cert_file = File::open(cert_path).with_context(|| {
-        format!(
-            "não foi possível abrir o certificado TLS {}",
-            cert_path.display()
-        )
-    })?;
-    let mut cert_reader = BufReader::new(cert_file);
-    let certs = rustls_pemfile::certs(&mut cert_reader)
+    let certs = CertificateDer::pem_file_iter(cert_path)
+        .with_context(|| {
+            format!(
+                "não foi possível abrir o certificado TLS {}",
+                cert_path.display()
+            )
+        })?
         .collect::<Result<Vec<_>, _>>()
         .context("certificado TLS PEM inválido")?;
     if certs.is_empty() {
         bail!("o arquivo de certificado TLS não contém certificados PEM");
     }
 
-    let key_file = File::open(key_path)
-        .with_context(|| format!("não foi possível abrir a chave TLS {}", key_path.display()))?;
-    let mut key_reader = BufReader::new(key_file);
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .context("chave TLS PEM inválida")?
-        .ok_or_else(|| anyhow!("o arquivo não contém uma chave privada PEM"))?;
+    let key = PrivateKeyDer::from_pem_file(key_path)
+        .with_context(|| format!("não foi possível ler a chave TLS {}", key_path.display()))?;
     let config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
@@ -871,14 +866,13 @@ fn client_tls_config(ca_file: Option<&Path>) -> anyhow::Result<rustls::ClientCon
     let mut roots =
         rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(ca_file) = ca_file {
-        let file = File::open(ca_file).with_context(|| {
-            format!(
-                "não foi possível abrir o certificado/CA {}",
-                ca_file.display()
-            )
-        })?;
-        let mut reader = BufReader::new(file);
-        let certs = rustls_pemfile::certs(&mut reader)
+        let certs = CertificateDer::pem_file_iter(ca_file)
+            .with_context(|| {
+                format!(
+                    "não foi possível abrir o certificado/CA {}",
+                    ca_file.display()
+                )
+            })?
             .collect::<Result<Vec<_>, _>>()
             .context("certificado/CA PEM inválido")?;
         if certs.is_empty() {
