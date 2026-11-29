@@ -27,9 +27,20 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Habilitado via `cargo build --features network` (ver src/p2p.rs).
 # `identify` é essencial: sem ele os nós não confirmam endereço externo e o
 # kad fica em modo Client (não responde requests inbound).
-libp2p = { version = "0.53", optional = true, features = ["tokio", "kad", "gossipsub", "identify", "noise", "tcp", "yamux", "macros"] }
+libp2p = { version = "0.53", optional = true, features = ["tokio", "kad", "gossipsub", "identify", "noise", "tcp", "yamux", "macros", "autonat", "relay", "dcutr"] }
 tokio = { version = "1.37", features = ["full"] }
 anyhow = "1.0"
+fs2 = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-pemfile = "2.2"
+webpki-roots = "0.26"
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.7"
+
+[dev-dependencies]
+rcgen = "0.13"
 
 [features]
 default = []

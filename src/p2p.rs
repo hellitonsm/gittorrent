@@ -17,7 +17,7 @@
 use anyhow::{anyhow, bail, Context};
 use libp2p::futures::StreamExt;
 use libp2p::swarm::{NetworkBehaviour, Swarm, SwarmEvent};
-use libp2p::{gossipsub, identify, kad, noise, tcp, yamux, Multiaddr, PeerId};
+use libp2p::{autonat, dcutr, gossipsub, identify, kad, noise, tcp, yamux, Multiaddr, PeerId};
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -63,6 +63,9 @@ pub struct Behaviour {
     /// Troca de endereços observados: sem ele o kad nunca confirma um
     /// endereço externo e fica em modo Client (ignora requests inbound).
     identify: identify::Behaviour,
+    autonat: autonat::Behaviour,
+    relay_client: libp2p::relay::client::Behaviour,
+    dcutr: dcutr::Behaviour,
 }
 
 type SwarmEventOut = SwarmEvent<BehaviourEvent>;
@@ -118,6 +121,11 @@ async fn run_event_loop(
                             addrs.push(address.clone());
                         }
                     }
+                    if let SwarmEvent::ExpiredListenAddr { address, .. } = &ev {
+                        if let Ok(mut addrs) = listen_addrs.lock() {
+                            remove_expired_listen_addr(&mut addrs, address);
+                        }
+                    }
                     if events.send(ev).is_err() {
                         break; // sem consumidores; encerra
                     }
@@ -129,6 +137,12 @@ async fn run_event_loop(
                 None => break,
             },
         }
+    }
+}
+
+fn remove_expired_listen_addr(addrs: &mut Vec<Multiaddr>, expired: &Multiaddr) {
+    if let Some(index) = addrs.iter().position(|addr| addr == expired) {
+        addrs.remove(index);
     }
 }
 
@@ -214,7 +228,7 @@ pub struct P2pNode {
 }
 
 impl P2pNode {
-    pub async fn new(bootstrap: Vec<Multiaddr>) -> anyhow::Result<Self> {
+    pub async fn new(bootstrap: Vec<Multiaddr>, relays: Vec<Multiaddr>) -> anyhow::Result<Self> {
         let mut swarm = libp2p::SwarmBuilder::with_new_identity()
             .with_tokio()
             .with_tcp(
@@ -222,7 +236,8 @@ impl P2pNode {
                 noise::Config::new,
                 yamux::Config::default,
             )?
-            .with_behaviour(|key| {
+            .with_relay_client(noise::Config::new, yamux::Config::default)?
+            .with_behaviour(|key, relay_client| {
                 let peer_id = PeerId::from(key.public());
 
                 let store_cfg = kad::store::MemoryStoreConfig {
@@ -249,16 +264,35 @@ impl P2pNode {
                     key.public(),
                 ));
 
+                let autonat = autonat::Behaviour::new(peer_id, autonat::Config::default());
+                let dcutr = dcutr::Behaviour::new(peer_id);
+
                 Ok(Behaviour {
                     kademlia,
                     gossipsub,
                     identify,
+                    autonat,
+                    relay_client,
+                    dcutr,
                 })
             })?
             .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
             .build();
 
         swarm.listen_on("/ip4/0.0.0.0/tcp/0".parse()?)?;
+
+        for relay in relays {
+            let relay_peer = extract_peer_id(&relay)
+                .ok_or_else(|| anyhow!("relay sem /p2p/<peer_id>: {}", relay))?;
+            swarm
+                .behaviour_mut()
+                .kademlia
+                .add_address(&relay_peer, strip_p2p(&relay));
+            let circuit_addr = relay.clone().with(libp2p::multiaddr::Protocol::P2pCircuit);
+            swarm
+                .listen_on(circuit_addr.clone())
+                .with_context(|| format!("solicitando reserva no relay {}", circuit_addr))?;
+        }
 
         let peer_id = *swarm.local_peer_id();
         let listen_addrs = Arc::new(Mutex::new(Vec::new()));
@@ -299,8 +333,18 @@ impl P2pNode {
     pub fn dialable_addrs(&self) -> Vec<Multiaddr> {
         let mut addrs = self.listen_addrs();
         for a in &mut addrs {
-            a.push(libp2p::multiaddr::Protocol::P2p(self.peer_id));
+            let already_has_peer_id = matches!(
+                a.iter().last(),
+                Some(libp2p::multiaddr::Protocol::P2p(peer)) if peer == self.peer_id
+            );
+            if !already_has_peer_id {
+                a.push(libp2p::multiaddr::Protocol::P2p(self.peer_id));
+            }
         }
+        addrs.sort_by_key(|addr| {
+            addr.iter()
+                .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit))
+        });
         addrs
     }
 
@@ -497,18 +541,21 @@ impl P2pNode {
 }
 
 fn extract_peer_id(addr: &Multiaddr) -> Option<PeerId> {
-    addr.iter().find_map(|p| match p {
-        libp2p::multiaddr::Protocol::P2p(peer) => Some(peer),
-        _ => None,
-    })
+    addr.iter()
+        .filter_map(|p| match p {
+            libp2p::multiaddr::Protocol::P2p(peer) => Some(peer),
+            _ => None,
+        })
+        .last()
 }
 
 fn strip_p2p(addr: &Multiaddr) -> Multiaddr {
+    let mut protocols: Vec<_> = addr.iter().collect();
+    if matches!(protocols.last(), Some(libp2p::multiaddr::Protocol::P2p(_))) {
+        protocols.pop();
+    }
     let mut out = Multiaddr::empty();
-    for proto in addr.iter() {
-        if matches!(proto, libp2p::multiaddr::Protocol::P2p(_)) {
-            break;
-        }
+    for proto in protocols {
         out.push(proto);
     }
     out
@@ -520,6 +567,43 @@ pub fn parse_bootstrap(list: &[String]) -> anyhow::Result<Vec<Multiaddr>> {
         .map(|s| {
             s.parse::<Multiaddr>()
                 .with_context(|| format!("endereço inválido: {}", s))
+        })
+        .collect()
+}
+
+/// Relay client addresses must identify a direct TCP endpoint and its peer.
+/// Circuit addresses and relay-server endpoints are deliberately not accepted.
+pub fn parse_relays(list: &[String]) -> anyhow::Result<Vec<Multiaddr>> {
+    list.iter()
+        .map(|s| {
+            let addr = s
+                .parse::<Multiaddr>()
+                .with_context(|| format!("relay multiaddr inválido '{}'", s))?;
+            let protocols: Vec<_> = addr.iter().collect();
+            let valid_endpoint = match protocols.as_slice() {
+                [
+                    libp2p::multiaddr::Protocol::Ip4(ip),
+                    libp2p::multiaddr::Protocol::Tcp(port),
+                    libp2p::multiaddr::Protocol::P2p(_),
+                ] => {
+                    !ip.is_unspecified()
+                        && !ip.is_multicast()
+                        && *ip != std::net::Ipv4Addr::BROADCAST
+                        && *port != 0
+                }
+                [
+                    libp2p::multiaddr::Protocol::Ip6(ip),
+                    libp2p::multiaddr::Protocol::Tcp(port),
+                    libp2p::multiaddr::Protocol::P2p(_),
+                ] => !ip.is_unspecified() && !ip.is_multicast() && *port != 0,
+                _ => false,
+            };
+            anyhow::ensure!(
+                valid_endpoint,
+                "relay '{}' deve ser um endpoint TCP direto no formato /ip4|ip6/<ip>/tcp/<porta>/p2p/<peer_id>",
+                s
+            );
+            Ok(addr)
         })
         .collect()
 }
@@ -591,9 +675,10 @@ async fn resolve_address(node: &mut P2pNode, target: &str) -> anyhow::Result<Str
 pub async fn fetch_commit(
     target: &str,
     bootstrap: &[String],
+    relays: &[String],
     policy: GuardPolicy,
 ) -> anyhow::Result<FetchedRepo> {
-    let mut node = P2pNode::new(parse_bootstrap(bootstrap)?).await?;
+    let mut node = P2pNode::new(parse_bootstrap(bootstrap)?, parse_relays(relays)?).await?;
     let address = resolve_address(&mut node, target).await?;
 
     // 2. HEAD sob `<endereço>`.
@@ -645,9 +730,10 @@ pub async fn fetch_pinned_commit(
     target: &str,
     pinned_hash: &str,
     bootstrap: &[String],
+    relays: &[String],
     policy: GuardPolicy,
 ) -> anyhow::Result<(String, Commit)> {
-    let mut node = P2pNode::new(parse_bootstrap(bootstrap)?).await?;
+    let mut node = P2pNode::new(parse_bootstrap(bootstrap)?, parse_relays(relays)?).await?;
     let address = resolve_address(&mut node, target).await?;
     let key = commit_record_key(&address, Some(pinned_hash));
     let bytes = node
@@ -660,8 +746,12 @@ pub async fn fetch_pinned_commit(
 
 /// Resolve apenas o endereço de um alvo (alias → endereço, DHT).
 /// Usado por `add-dep` para gravar o endereço real no `.p2pdeps`.
-pub async fn resolve_target_address(target: &str, bootstrap: &[String]) -> anyhow::Result<String> {
-    let mut node = P2pNode::new(parse_bootstrap(bootstrap)?).await?;
+pub async fn resolve_target_address(
+    target: &str,
+    bootstrap: &[String],
+    relays: &[String],
+) -> anyhow::Result<String> {
+    let mut node = P2pNode::new(parse_bootstrap(bootstrap)?, parse_relays(relays)?).await?;
     resolve_address(&mut node, target).await
 }
 
@@ -722,6 +812,7 @@ pub async fn publish_pr(
     target: &str,
     pr: &PullRequest,
     bootstrap: &[String],
+    relays: &[String],
 ) -> anyhow::Result<()> {
     anyhow::ensure!(pr.is_valid(), "PR com assinatura inválida — não publicado");
     anyhow::ensure!(
@@ -733,7 +824,7 @@ pub async fn publish_pr(
     let payload = serde_json::to_vec(pr)?;
     let key = pr_record_key(target, &pr.pr_id);
 
-    let mut node = P2pNode::new(parse_bootstrap(bootstrap)?).await?;
+    let mut node = P2pNode::new(parse_bootstrap(bootstrap)?, parse_relays(relays)?).await?;
     node.put_record(&key, payload.clone()).await?;
     // Índice determinístico: sem ele ninguém descobre os PRs do repositório.
     append_pr_index(&mut node, target, &pr.pr_id).await?;
@@ -749,8 +840,12 @@ pub async fn publish_pr(
 /// Lista os PRs **válidos** de um endereço: lê o índice `<alvo>#prs` e busca
 /// cada registro `pr:<alvo>#<pr_id>`, revalidando assinatura e destinatário
 /// (o que está na rede nunca é confiado sem validação).
-pub async fn list_prs(target: &str, bootstrap: &[String]) -> anyhow::Result<Vec<PullRequest>> {
-    let mut node = P2pNode::new(parse_bootstrap(bootstrap)?).await?;
+pub async fn list_prs(
+    target: &str,
+    bootstrap: &[String],
+    relays: &[String],
+) -> anyhow::Result<Vec<PullRequest>> {
+    let mut node = P2pNode::new(parse_bootstrap(bootstrap)?, parse_relays(relays)?).await?;
     let index: Vec<String> = match node.get_record(&pr_index_key(target)).await? {
         Some(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
         None => return Ok(Vec::new()),
@@ -794,12 +889,44 @@ pub fn store_pr_inbox(pr: &PullRequest) -> anyhow::Result<bool> {
 /// Sequência monotônica para registros mutáveis (BEP-44 style), persistida em `.p2pgit/seq`.
 pub fn next_seq() -> anyhow::Result<u64> {
     let path = std::path::Path::new(".p2pgit/seq");
-    let current: u64 = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
-    let next = current + 1;
-    std::fs::write(path, next.to_string())?;
+    next_seq_at(path)
+}
+
+fn next_seq_at(path: &std::path::Path) -> anyhow::Result<u64> {
+    use fs2::FileExt;
+    use std::fs::OpenOptions;
+
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let lock_path = path.with_file_name(format!(
+        "{}.lock",
+        path.file_name()
+            .ok_or_else(|| anyhow!("sequence path has no file name: {}", path.display()))?
+            .to_string_lossy()
+    ));
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+    lock.lock_exclusive()?;
+
+    let current: u64 = match std::fs::read_to_string(path) {
+        Ok(contents) => contents
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid sequence number in {}", path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to read sequence file {}", path.display()));
+        }
+    };
+    let next = current
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("sequence number overflow in {}", path.display()))?;
+    crate::fsutil::atomic_write(path, next.to_string().as_bytes())?;
     Ok(next)
 }
 
@@ -809,8 +936,9 @@ pub async fn publish_alias(
     alias: &str,
     namespace: &str,
     bootstrap: &[String],
+    relays: &[String],
 ) -> anyhow::Result<()> {
-    let mut node = P2pNode::new(parse_bootstrap(bootstrap)?).await?;
+    let mut node = P2pNode::new(parse_bootstrap(bootstrap)?, parse_relays(relays)?).await?;
     let seq = next_seq()?;
     let envelope = AliasEnvelope::create(id, seq, alias, namespace)?;
     let key = alias_record_key(namespace, alias);
@@ -823,8 +951,15 @@ pub async fn publish_alias(
 /// Semeia o repositório local na DHT: HEAD, histórico completo e aliases.
 /// Retorna o número de registros gravados.
 pub async fn seed_local_repo(node: &mut P2pNode) -> anyhow::Result<usize> {
-    let id: RepoIdentity =
-        serde_json::from_str(&std::fs::read_to_string(".p2pgit/identity.json")?)?;
+    let id = load_local_identity(std::path::Path::new(".p2pgit/identity.json"))?
+        .ok_or_else(|| anyhow::anyhow!("identidade local ausente"))?;
+    seed_local_repo_with_identity(node, &id).await
+}
+
+async fn seed_local_repo_with_identity(
+    node: &mut P2pNode,
+    id: &RepoIdentity,
+) -> anyhow::Result<usize> {
     let head = std::fs::read_to_string(".p2pgit/HEAD")?.trim().to_string();
     let mut seeded = 0;
 
@@ -881,9 +1016,43 @@ pub async fn seed_local_repo(node: &mut P2pNode) -> anyhow::Result<usize> {
     Ok(seeded)
 }
 
+fn load_local_identity(path: &std::path::Path) -> anyhow::Result<Option<RepoIdentity>> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+
+    let identity: RepoIdentity = crate::fsutil::read_private_json(path)?;
+    crate::naming::validate_secret_identity(&identity)?;
+    Ok(Some(identity))
+}
+
+fn daemon_local_identity(path: &std::path::Path) -> Option<RepoIdentity> {
+    match load_local_identity(path) {
+        Ok(identity) => identity,
+        Err(error) => {
+            eprintln!(
+                "[identity] aviso: identidade local inválida ou ilegível ({}); continuando sem identidade local: {error}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
 /// Daemon: inicia o nó, semeia o repositório local e reage a eventos de rede.
-pub async fn run_dht(bootstrap: Vec<String>) -> anyhow::Result<()> {
-    let mut node = P2pNode::new(parse_bootstrap(&bootstrap)?).await?;
+pub async fn run_dht(bootstrap: Vec<String>, relays: Vec<String>) -> anyhow::Result<()> {
+    run_dht_until(bootstrap, relays, std::future::pending()).await
+}
+
+pub async fn run_dht_until<F>(
+    bootstrap: Vec<String>,
+    relays: Vec<String>,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    let mut node = P2pNode::new(parse_bootstrap(&bootstrap)?, parse_relays(&relays)?).await?;
     println!("PeerId: {}", node.peer_id());
     for addr in node.dialable_addrs() {
         println!("Ouvindo em: {}", addr);
@@ -892,10 +1061,11 @@ pub async fn run_dht(bootstrap: Vec<String>) -> anyhow::Result<()> {
     node.gossip_subscribe(ANNOUNCE_TOPIC).await?;
 
     // Recebe PRs destinados a ESTE repositório (tópico por endereço).
-    let own_address = std::fs::read_to_string(".p2pgit/identity.json")
-        .ok()
-        .and_then(|s| serde_json::from_str::<RepoIdentity>(&s).ok())
-        .map(|id| id.onion_like_address);
+    let identity_path = std::path::Path::new(".p2pgit/identity.json");
+    let local_identity = daemon_local_identity(identity_path);
+    let own_address = local_identity
+        .as_ref()
+        .map(|identity| identity.onion_like_address.clone());
     if let Some(address) = &own_address {
         match node.gossip_subscribe(&pr_topic(address)).await {
             Ok(()) => println!("Aguardando PRs no tópico '{}'", pr_topic(address)),
@@ -903,18 +1073,19 @@ pub async fn run_dht(bootstrap: Vec<String>) -> anyhow::Result<()> {
         }
     }
 
-    match seed_local_repo(&mut node).await {
-        Ok(n) if n > 0 => println!("{} registro(s) semeado(s) na DHT.", n),
-        Ok(_) => println!("Nada para semear (repo não inicializado ou sem commits/aliases)."),
-        Err(e) => eprintln!("[seed] {}", e),
+    if let Some(identity) = &local_identity {
+        match seed_local_repo_with_identity(&mut node, identity).await {
+            Ok(n) if n > 0 => println!("{} registro(s) semeado(s) na DHT.", n),
+            Ok(_) => println!("Nada para semear (repo não inicializado ou sem commits/aliases)."),
+            Err(e) => eprintln!("[seed] {}", e),
+        }
+    } else {
+        println!("Sem identidade local válida; ignorando semeadura e anúncio do HEAD.");
     }
 
     // Anuncia o HEAD local (falha silenciosamente sem peers conectados).
-    if let (Ok(id_json), Ok(head)) = (
-        std::fs::read_to_string(".p2pgit/identity.json"),
-        std::fs::read_to_string(".p2pgit/HEAD"),
-    ) {
-        if let Ok(id) = serde_json::from_str::<RepoIdentity>(&id_json) {
+    if let Some(id) = &local_identity {
+        if let Ok(head) = std::fs::read_to_string(".p2pgit/HEAD") {
             let ann = HeadAnnouncement::new(&id, head.trim())?;
             match node
                 .gossip_publish(ANNOUNCE_TOPIC, serde_json::to_vec(&ann)?)
@@ -927,7 +1098,15 @@ pub async fn run_dht(bootstrap: Vec<String>) -> anyhow::Result<()> {
     }
 
     println!("Nó DHT iniciado. Aguardando conexões...");
-    while let Some(event) = node.next_event().await {
+    tokio::pin!(shutdown);
+    loop {
+        let event = tokio::select! {
+            _ = &mut shutdown => break,
+            event = node.next_event() => match event {
+                Some(event) => event,
+                None => break,
+            },
+        };
         match event {
             SwarmEvent::Behaviour(BehaviourEvent::Kademlia(
                 kad::Event::OutboundQueryProgressed { result, .. },
@@ -945,6 +1124,13 @@ pub async fn run_dht(bootstrap: Vec<String>) -> anyhow::Result<()> {
             },
             SwarmEvent::ConnectionEstablished { peer_id, .. } => {
                 println!("Peer conectado: {}", peer_id);
+            }
+            SwarmEvent::NewListenAddr { address, .. }
+                if address
+                    .iter()
+                    .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit)) =>
+            {
+                println!("Reserva de relay confirmada: {}", address);
             }
             SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(gossipsub::Event::Message {
                 message,
@@ -1000,15 +1186,271 @@ pub async fn run_dht(bootstrap: Vec<String>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[derive(NetworkBehaviour)]
+    struct TestRelayBehaviour {
+        relay: libp2p::relay::Behaviour,
+    }
+
+    fn scratch_identity_path() -> std::path::PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("p2pgit-p2p-identity-{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("identity.json")
+    }
+
+    #[test]
+    fn daemon_ignores_missing_or_invalid_local_identity() {
+        let path = scratch_identity_path();
+        assert!(daemon_local_identity(&path).is_none());
+
+        std::fs::write(&path, b"{").unwrap();
+        assert!(daemon_local_identity(&path).is_none());
+
+        let mut invalid = RepoIdentity::generate(None);
+        invalid.onion_like_address = "invalid.p2pgit".into();
+        crate::fsutil::atomic_write(&path, &serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert!(daemon_local_identity(&path).is_none());
+
+        let identity = RepoIdentity::generate(None);
+        crate::fsutil::atomic_write(&path, &serde_json::to_vec(&identity).unwrap()).unwrap();
+        let loaded = daemon_local_identity(&path).unwrap();
+        assert_eq!(loaded.public_key_hex, identity.public_key_hex);
+
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn concurrent_sequence_allocations_are_unique_and_persist_maximum() {
+        let path = scratch_identity_path().with_file_name("seq");
+        let workers = 12;
+        let allocations_per_worker = 20;
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    (0..allocations_per_worker)
+                        .map(|_| next_seq_at(&path).unwrap())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+
+        let mut sequences: Vec<_> = handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect();
+        sequences.sort_unstable();
+        let expected_count = workers * allocations_per_worker;
+        assert_eq!(sequences, (1..=expected_count as u64).collect::<Vec<_>>());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            expected_count.to_string()
+        );
+
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn sequence_overflow_is_reported_without_reusing_a_number() {
+        let path = scratch_identity_path().with_file_name("seq");
+        std::fs::write(&path, u64::MAX.to_string()).unwrap();
+
+        assert!(next_seq_at(&path).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            u64::MAX.to_string()
+        );
+
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn expired_listen_addr_removes_only_one_matching_address() {
+        let direct: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
+        let relay_a: Multiaddr = "/ip4/127.0.0.1/tcp/4002/p2p-circuit".parse().unwrap();
+        let relay_b: Multiaddr = "/ip4/127.0.0.1/tcp/4003/p2p-circuit".parse().unwrap();
+        let mut addrs = vec![
+            direct.clone(),
+            relay_a.clone(),
+            relay_a.clone(),
+            relay_b.clone(),
+        ];
+
+        remove_expired_listen_addr(&mut addrs, &relay_a);
+
+        assert_eq!(addrs, vec![direct, relay_a, relay_b]);
+    }
+
+    #[test]
+    fn relay_multiaddrs_accept_valid_tcp_endpoints() {
+        let relay_peer = PeerId::random();
+        let valid = [
+            format!("/ip4/127.0.0.1/tcp/4001/p2p/{relay_peer}"),
+            format!("/ip6/::1/tcp/4001/p2p/{relay_peer}"),
+            format!("/ip4/8.8.8.8/tcp/4001/p2p/{relay_peer}"),
+            format!("/ip6/2001:4860:4860::8888/tcp/4001/p2p/{relay_peer}"),
+        ];
+
+        let parsed = parse_relays(&valid).unwrap();
+        assert_eq!(parsed.len(), valid.len());
+        assert!(parsed
+            .iter()
+            .all(|addr| extract_peer_id(addr) == Some(relay_peer)));
+    }
+
+    #[test]
+    fn relay_multiaddrs_reject_unsafe_ips_and_malformed_endpoints() {
+        let relay_peer = PeerId::random();
+        let invalid = [
+            "/ip4/0.0.0.0/tcp/4001/p2p/{peer}",
+            "/ip4/224.0.0.1/tcp/4001/p2p/{peer}",
+            "/ip4/255.255.255.255/tcp/4001/p2p/{peer}",
+            "/ip6/::/tcp/4001/p2p/{peer}",
+            "/ip6/ff02::1/tcp/4001/p2p/{peer}",
+            "/ip4/127.0.0.1/tcp/0/p2p/{peer}",
+            "/ip4/127.0.0.1/udp/4001/p2p/{peer}",
+            "/ip4/127.0.0.1/tcp/4001",
+            "/ip4/127.0.0.1/tcp/4001/p2p/not-a-peer-id",
+            "/ip4/127.0.0.1/tcp/4001/p2p/{peer}/p2p-circuit",
+        ];
+
+        for invalid in invalid {
+            let input = invalid.replace("{peer}", &relay_peer.to_string());
+            assert!(
+                parse_relays(&[input.clone()]).is_err(),
+                "accepted invalid relay multiaddr: {input}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_aware_behaviour_initializes_without_configured_relays() {
+        let node = P2pNode::new(Vec::new(), Vec::new()).await.unwrap();
+        assert!(!node.listen_addrs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn relay_circuit_connects_clients_on_loopback() {
+        let mut relay_server = libp2p::SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                tcp::Config::default(),
+                noise::Config::new,
+                yamux::Config::default,
+            )
+            .unwrap()
+            .with_behaviour(|key| TestRelayBehaviour {
+                relay: libp2p::relay::Behaviour::new(
+                    PeerId::from(key.public()),
+                    libp2p::relay::Config::default(),
+                ),
+            })
+            .unwrap()
+            .build();
+        relay_server
+            .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .unwrap();
+        let relay_listen_addr = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(SwarmEvent::NewListenAddr { address, .. }) = relay_server.next().await {
+                    break address;
+                }
+            }
+        })
+        .await
+        .expect("relay server should listen");
+        let relay_peer = *relay_server.local_peer_id();
+        relay_server.add_external_address(relay_listen_addr.clone());
+        let relay_addr = relay_listen_addr.with(libp2p::multiaddr::Protocol::P2p(relay_peer));
+        tokio::spawn(async move { while relay_server.next().await.is_some() {} });
+
+        let relay_config = vec![relay_addr.to_string()];
+        let client_a = P2pNode::new(Vec::new(), parse_relays(&relay_config).unwrap())
+            .await
+            .unwrap();
+        let mut client_b = P2pNode::new(Vec::new(), parse_relays(&relay_config).unwrap())
+            .await
+            .unwrap();
+
+        let relay_client_addrs = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let addrs = client_a.dialable_addrs();
+                if addrs.iter().any(|addr| {
+                    addr.iter()
+                        .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit))
+                }) {
+                    break addrs;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("relay reservation should be confirmed");
+        let direct_position = relay_client_addrs
+            .iter()
+            .position(|addr| {
+                !addr
+                    .iter()
+                    .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit))
+            })
+            .unwrap();
+        let relay_position = relay_client_addrs
+            .iter()
+            .position(|addr| {
+                addr.iter()
+                    .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit))
+            })
+            .unwrap();
+        assert!(direct_position < relay_position);
+        let relay_client_addr = relay_client_addrs[relay_position].clone();
+
+        assert_eq!(
+            client_b.connect_bootstrap(relay_client_addr).await.unwrap(),
+            client_a.peer_id()
+        );
+    }
+
+    #[test]
+    fn missing_sequence_file_is_initialized_from_zero() {
+        let path = scratch_identity_path().with_file_name("seq");
+        assert!(!path.exists());
+
+        assert_eq!(next_seq_at(&path).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1");
+
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn invalid_persisted_sequence_is_reported_without_overwriting_file() {
+        let path = scratch_identity_path().with_file_name("seq");
+        for value in ["not-a-number", "18446744073709551616"] {
+            std::fs::write(&path, value).unwrap();
+
+            let error = next_seq_at(&path).unwrap_err();
+            assert!(
+                error.to_string().contains("invalid sequence number"),
+                "unexpected error for {value:?}: {error}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), value);
+        }
+
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
 
     /// Dois nós em loopback: B publica um registro, A o encontra
     /// (via replicação ou query na rede).
     #[tokio::test]
     async fn two_nodes_put_and_get_record() {
-        let mut a = P2pNode::new(vec![]).await.unwrap();
+        let mut a = P2pNode::new(vec![], vec![]).await.unwrap();
         let addr_a = a.dialable_addrs()[0].clone();
 
-        let mut b = P2pNode::new(vec![addr_a]).await.unwrap();
+        let mut b = P2pNode::new(vec![addr_a], vec![]).await.unwrap();
         b.put_record("chave-teste", b"valor-p2pgit".to_vec())
             .await
             .unwrap();

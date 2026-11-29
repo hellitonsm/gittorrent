@@ -1,10 +1,14 @@
+mod fsutil;
 mod identity;
+mod naming;
 mod network;
 #[cfg(feature = "network")]
 mod p2p;
 mod repo;
 mod sanitizer;
+mod service;
 
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 use identity::RepoIdentity;
 use network::{
@@ -14,7 +18,7 @@ use network::{
 use repo::{BinaryManifestEntry, Commit, LinkedRepository, PullRequest};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 // `warn` só é usado nos caminhos com feature 'network'.
 #[cfg_attr(not(feature = "network"), allow(unused_imports))]
@@ -56,7 +60,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Cria um novo repositório, gera chaves (pública/privada) e endereço estilo Tor
+    /// Instalação e execução sob gerenciadores de serviço nativos
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommands,
+    },
+    /// Serviço central de nomes amigáveis
+    Registry {
+        #[command(subcommand)]
+        command: RegistryCommands,
+    },
+    /// Configuração e estado do nó servidor
+    Server {
+        #[command(subcommand)]
+        command: ServerCommands,
+    },
+    /// Cria um repositório, gera chaves e um endereço p2pgit inspirado no formato Tor
     Init {
         #[arg(short, long)]
         alias: Option<String>,
@@ -69,6 +88,9 @@ enum Commands {
         /// Nodes bootstrap da DHT (feature 'network'); padrão: ~/.p2pgit/bootstrap.txt
         #[arg(long)]
         bootstrap: Vec<String>,
+        /// Multiaddr de relay operado/confiável; pode ser repetida
+        #[arg(long = "relay", value_name = "MULTIADDR")]
+        relays: Vec<String>,
     },
     /// Cria um commit de código puro (máx 512 KB) assinado com a chave privada
     Commit {
@@ -89,14 +111,29 @@ enum Commands {
         /// Prefixo do hash (mínimo 4 caracteres)
         hash: String,
     },
-    /// Clona um repositório via endereço Tor, Alias ou arquivo de commit local
+    /// Clona um repositório via endereço .p2pgit, nome, alias ou arquivo local
     Clone {
         target: String,
         #[arg(short, long, default_value = "clone")]
         out: String,
+        /// Endereço host:porta do registry central para resolver nomes amigáveis
+        #[arg(long, requires = "registry_key")]
+        registry: Option<String>,
+        /// Chave pública fixada do registry
+        #[arg(long, requires = "registry")]
+        registry_key: Option<String>,
+        /// CA/certificado PEM adicional confiável para TLS do registry remoto
+        #[arg(long)]
+        registry_ca: Option<PathBuf>,
+        /// Usa TLS também para registry em loopback
+        #[arg(long)]
+        registry_tls: bool,
         /// Nodes bootstrap da DHT (feature 'network'); padrão: ~/.p2pgit/bootstrap.txt
         #[arg(long)]
         bootstrap: Vec<String>,
+        /// Multiaddr de relay operado/confiável; pode ser repetida
+        #[arg(long = "relay", value_name = "MULTIADDR")]
+        relays: Vec<String>,
         /// Profundidade de dependências `.p2pdeps` a montar (padrão: 1)
         #[arg(long, default_value_t = 1)]
         depth: u32,
@@ -109,6 +146,9 @@ enum Commands {
         /// Nodes bootstrap da DHT (feature 'network'); publica o PR na rede
         #[arg(long)]
         bootstrap: Vec<String>,
+        /// Multiaddr de relay operado/confiável; pode ser repetida
+        #[arg(long = "relay", value_name = "MULTIADDR")]
+        relays: Vec<String>,
     },
     /// Verifica a assinatura de um PR e re-assina o merge com a chave original
     ApprovePr { pr_file: String },
@@ -117,6 +157,9 @@ enum Commands {
         /// Nodes bootstrap da DHT (feature 'network'); consulta o índice de PRs
         #[arg(long)]
         bootstrap: Vec<String>,
+        /// Multiaddr de relay operado/confiável; pode ser repetida
+        #[arg(long = "relay", value_name = "MULTIADDR")]
+        relays: Vec<String>,
     },
     /// Mostra o endereço, a chave pública e o estado atual do repositório
     Status,
@@ -155,13 +198,337 @@ enum Commands {
         /// Nodes bootstrap da DHT (feature 'network'); padrão: ~/.p2pgit/bootstrap.txt
         #[arg(long)]
         bootstrap: Vec<String>,
+        /// Multiaddr de relay operado/confiável; pode ser repetida
+        #[arg(long = "relay", value_name = "MULTIADDR")]
+        relays: Vec<String>,
     },
     /// Inicia um nó DHT Kademlia (requer a feature 'network')
     #[cfg(feature = "network")]
     Daemon {
         #[arg(long)]
         bootstrap: Vec<String>,
+        /// Multiaddr de relay operado/confiável; pode ser repetida
+        #[arg(long = "relay", value_name = "MULTIADDR")]
+        relays: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum ServiceCommands {
+    /// Grava configuração privada para um registry ou daemon
+    Configure {
+        #[arg(value_enum)]
+        kind: ServiceKindArg,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        working_dir: PathBuf,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+        #[arg(long)]
+        bootstrap: Vec<String>,
+        #[arg(long = "relay", value_name = "MULTIADDR")]
+        relays: Vec<String>,
+    },
+    /// Gera um unit systemd ou um plist launchd para a configuração
+    Unit {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, value_enum)]
+        format: ServiceUnitFormat,
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Entrada de execução usada pelos gerenciadores de serviço POSIX
+    Run {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Entrada de execução Windows Service Control Manager
+    Host {
+        #[arg(long)]
+        config: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ServiceKindArg {
+    Registry,
+    Daemon,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ServiceUnitFormat {
+    Systemd,
+    Launchd,
+}
+
+#[derive(Subcommand)]
+enum RegistryCommands {
+    /// Inicia o registry central pela rede normal (sem Tor)
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:7788")]
+        listen: std::net::SocketAddr,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Certificado TLS em PEM (obrigatório junto com --tls-key para rede remota)
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        /// Chave privada TLS em PEM
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+    },
+    /// Resolve um nome amigável usando um registry confiável
+    Resolve {
+        name: String,
+        #[arg(long)]
+        registry: String,
+        #[arg(long)]
+        registry_key: String,
+        /// CA/certificado PEM adicional confiável para TLS do registry remoto
+        #[arg(long)]
+        registry_ca: Option<PathBuf>,
+        /// Usa TLS também para registry em loopback
+        #[arg(long)]
+        registry_tls: bool,
+        #[arg(long, default_value = DEFAULT_CLIENT_NAMESPACE)]
+        namespace: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServerCommands {
+    /// Gera identidade persistente e reserva um nome no registry
+    Setup {
+        #[arg(long)]
+        registry: String,
+        #[arg(long)]
+        registry_key: String,
+        /// CA/certificado PEM adicional confiável para TLS do registry remoto
+        #[arg(long)]
+        registry_ca: Option<PathBuf>,
+        /// Usa TLS também para registry em loopback
+        #[arg(long)]
+        registry_tls: bool,
+        #[arg(long)]
+        name: Option<String>,
+        /// Chave de recuperação exportada separadamente; mantenha offline, fora de identity.json.
+        #[arg(long, required = true)]
+        recovery_key: PathBuf,
+        #[arg(long, default_value = DEFAULT_CLIENT_NAMESPACE)]
+        namespace: String,
+    },
+    /// Gera uma chave de recuperação offline separada.
+    RecoveryKey {
+        #[command(subcommand)]
+        command: RecoveryKeyCommands,
+    },
+    /// Associa ou gira a chave de recuperação com assinatura do proprietário atual.
+    SetRecoveryKey {
+        #[arg(long)]
+        registry: String,
+        #[arg(long)]
+        registry_key: String,
+        #[arg(long)]
+        registry_ca: Option<PathBuf>,
+        #[arg(long)]
+        registry_tls: bool,
+        #[arg(long)]
+        recovery_key: PathBuf,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = DEFAULT_CLIENT_NAMESPACE)]
+        namespace: String,
+    },
+    /// Recupera o nome registrado com a chave offline em uma identidade nova.
+    Recover {
+        #[arg(long)]
+        registry: String,
+        #[arg(long)]
+        registry_key: String,
+        #[arg(long)]
+        registry_ca: Option<PathBuf>,
+        #[arg(long)]
+        registry_tls: bool,
+        #[arg(long)]
+        recovery_key: PathBuf,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = DEFAULT_CLIENT_NAMESPACE)]
+        namespace: String,
+    },
+    /// Transfere a reserva com consentimento dos proprietários atual e novo.
+    Transfer {
+        #[arg(long)]
+        registry: String,
+        #[arg(long)]
+        registry_key: String,
+        #[arg(long)]
+        registry_ca: Option<PathBuf>,
+        #[arg(long)]
+        registry_tls: bool,
+        #[arg(long)]
+        new_identity: PathBuf,
+        #[arg(long)]
+        recovery_key: PathBuf,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = DEFAULT_CLIENT_NAMESPACE)]
+        namespace: String,
+    },
+    /// Exibe a identidade e o nome registrados neste computador
+    Status,
+}
+
+#[derive(Subcommand)]
+enum RecoveryKeyCommands {
+    /// Cria o arquivo privado da chave de recuperação no local indicado.
+    Generate {
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ServerConfig {
+    name: String,
+    namespace: String,
+    address: String,
+    registry: String,
+    registry_key: String,
+}
+
+fn server_identity_path() -> PathBuf {
+    PathBuf::from(IDENTITY_FILE)
+}
+
+fn server_config_path() -> PathBuf {
+    PathBuf::from(".p2pgit/server.json")
+}
+
+fn read_server_identity() -> anyhow::Result<RepoIdentity> {
+    let identity = read_identity()?;
+    naming::validate_secret_identity(&identity)?;
+    Ok(identity)
+}
+
+fn request_server_name(name: Option<String>) -> anyhow::Result<String> {
+    if let Some(name) = name {
+        return Ok(name);
+    }
+    if !std::io::stdin().is_terminal() {
+        anyhow::bail!("Informe --name em execução não interativa.");
+    }
+    print!("Escolha um nome fácil para este servidor: ");
+    std::io::stdout().flush()?;
+    let mut name = String::new();
+    std::io::stdin().read_line(&mut name)?;
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        anyhow::bail!("O nome não pode ficar vazio.");
+    }
+    Ok(name)
+}
+
+fn confirm_server_recovery(qualified_name: &str, assume_yes: bool) -> anyhow::Result<()> {
+    if assume_yes {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        anyhow::bail!("recuperação não interativa requer confirmação explícita com --yes");
+    }
+    let expected = format!("RECOVER {qualified_name}");
+    print!("Isso substituirá a identidade online. Digite '{expected}' para confirmar: ");
+    std::io::stdout().flush()?;
+    let mut confirmation = String::new();
+    std::io::stdin().read_line(&mut confirmation)?;
+    if confirmation.trim() != expected {
+        anyhow::bail!("recuperação cancelada");
+    }
+    Ok(())
+}
+
+async fn setup_server(
+    registry: String,
+    registry_key: String,
+    registry_ca: Option<PathBuf>,
+    registry_tls: bool,
+    recovery_key_path: PathBuf,
+    name: Option<String>,
+    namespace: String,
+) -> anyhow::Result<()> {
+    let directory = Path::new(".p2pgit");
+    fs::create_dir_all(directory)?;
+    let config_path = server_config_path();
+    if config_path.exists() {
+        anyhow::bail!(
+            "Este computador já tem um servidor configurado. Consulte `p2pgit server status`."
+        );
+    }
+
+    let identity_path = server_identity_path();
+    let identity = if identity_path.exists() {
+        read_server_identity()?
+    } else {
+        let identity = RepoIdentity::generate(None);
+        fsutil::atomic_write(&identity_path, &serde_json::to_vec_pretty(&identity)?)?;
+        fsutil::restrict_owner_readwrite(&identity_path)?;
+        identity
+    };
+    let recovery_identity = read_recovery_identity(&recovery_key_path)?;
+    if !Path::new(BINARIES_FILE).exists() {
+        fs::write(
+            BINARIES_FILE,
+            serde_json::to_vec_pretty(&Vec::<BinaryManifestEntry>::new())?,
+        )?;
+    }
+    if !Path::new(DEPS_FILE).exists() {
+        fs::write(
+            DEPS_FILE,
+            serde_json::to_vec_pretty(&Vec::<LinkedRepository>::new())?,
+        )?;
+    }
+
+    let name = request_server_name(name)?;
+    let record = naming::register_name(
+        &registry,
+        &registry_key,
+        registry_ca.as_deref(),
+        registry_tls,
+        &identity,
+        &recovery_identity,
+        &name,
+        &namespace,
+    )
+    .await?;
+    let mut aliases = AliasRegistry::load(Path::new(ALIASES_FILE))?;
+    aliases.insert(record.alias_record())?;
+    aliases.save(Path::new(ALIASES_FILE))?;
+    let config = ServerConfig {
+        name: record.alias.clone(),
+        namespace: record.namespace.clone(),
+        address: record.target_address.clone(),
+        registry,
+        registry_key,
+    };
+    fsutil::atomic_write(&config_path, &serde_json::to_vec_pretty(&config)?)?;
+    fsutil::restrict_owner_readwrite(&config_path)?;
+
+    println!("Servidor configurado: {}", record.qualified());
+    println!(
+        "Endereço p2pgit (formato inspirado no Tor): {}",
+        record.target_address
+    );
+    println!("Chave privada salva em {}", identity_path.display());
+    Ok(())
 }
 
 /// Resolve a política do guard: --strict vence, depois --yes, e em TTY
@@ -182,7 +549,82 @@ fn read_identity() -> anyhow::Result<RepoIdentity> {
     if !Path::new(IDENTITY_FILE).exists() {
         anyhow::bail!("Repositório não inicializado. Execute 'p2pgit init' primeiro.");
     }
-    Ok(serde_json::from_str(&fs::read_to_string(IDENTITY_FILE)?)?)
+    fsutil::read_private_json(Path::new(IDENTITY_FILE))
+}
+
+fn read_recovery_identity(path: &Path) -> anyhow::Result<RepoIdentity> {
+    let normalized = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    if normalized.contains("\\.p2pgit\\") || normalized.ends_with("\\.p2pgit") {
+        anyhow::bail!("a chave de recuperação deve ficar fora de .p2pgit e da identidade online");
+    }
+    let recovery: RepoIdentity = fsutil::read_private_json(path).with_context(|| {
+        format!(
+            "não foi possível ler a chave de recuperação {}",
+            path.display()
+        )
+    })?;
+    naming::validate_secret_identity(&recovery)
+        .context("chave de recuperação inválida ou sem chave privada")?;
+    Ok(recovery)
+}
+
+fn generate_recovery_key(path: &Path) -> anyhow::Result<RepoIdentity> {
+    let normalized = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    if normalized.contains("\\.p2pgit\\")
+        || normalized.ends_with("\\.p2pgit")
+        || path == Path::new(IDENTITY_FILE)
+    {
+        anyhow::bail!("guarde a chave de recuperação fora de .p2pgit, em mídia offline separada");
+    }
+    let identity = RepoIdentity::generate(None);
+    fsutil::atomic_write(path, &serde_json::to_vec_pretty(&identity)?)?;
+    fsutil::restrict_owner_readwrite(path)?;
+    Ok(identity)
+}
+
+fn persist_server_update(
+    identity: &RepoIdentity,
+    record: &naming::RegistryRecord,
+    registry: String,
+    registry_key: String,
+) -> anyhow::Result<()> {
+    fs::create_dir_all(".p2pgit")?;
+    fsutil::atomic_write(
+        &server_identity_path(),
+        &serde_json::to_vec_pretty(identity)?,
+    )?;
+    fsutil::restrict_owner_readwrite(&server_identity_path())?;
+    let mut aliases = AliasRegistry::load(Path::new(ALIASES_FILE))?;
+    aliases.insert(record.alias_record())?;
+    aliases.save(Path::new(ALIASES_FILE))?;
+    if !Path::new(BINARIES_FILE).exists() {
+        fs::write(
+            BINARIES_FILE,
+            serde_json::to_vec_pretty(&Vec::<BinaryManifestEntry>::new())?,
+        )?;
+    }
+    if !Path::new(DEPS_FILE).exists() {
+        fs::write(
+            DEPS_FILE,
+            serde_json::to_vec_pretty(&Vec::<LinkedRepository>::new())?,
+        )?;
+    }
+    let config = ServerConfig {
+        name: record.alias.clone(),
+        namespace: record.namespace.clone(),
+        address: record.target_address.clone(),
+        registry,
+        registry_key,
+    };
+    fsutil::atomic_write(&server_config_path(), &serde_json::to_vec_pretty(&config)?)?;
+    fsutil::restrict_owner_readwrite(&server_config_path())?;
+    Ok(())
 }
 
 fn read_head() -> Option<String> {
@@ -385,6 +827,7 @@ async fn mount_dependencies(
     head: &Commit,
     base: &Path,
     boot: &[String],
+    relays: &[String],
     policy: GuardPolicy,
     depth: u32,
     visited: &mut HashSet<String>,
@@ -407,6 +850,7 @@ async fn mount_dependencies(
             &dep.target_address_or_alias,
             &dep.pinned_commit_hash,
             boot,
+            relays,
             policy,
         )
         .await
@@ -442,6 +886,7 @@ async fn mount_dependencies(
                         &commit,
                         &mount,
                         boot,
+                        relays,
                         policy,
                         depth - 1,
                         visited,
@@ -510,6 +955,7 @@ async fn mount_cloned_dependencies(
     head: &Commit,
     out_path: &Path,
     bootstrap: &[String],
+    relays: &[String],
     policy: GuardPolicy,
     depth: u32,
 ) -> anyhow::Result<()> {
@@ -527,6 +973,7 @@ async fn mount_cloned_dependencies(
         head,
         out_path,
         &boot,
+        relays,
         policy,
         depth,
         &mut visited,
@@ -587,12 +1034,288 @@ fn resolve_target(target: &str) -> anyhow::Result<PathBuf> {
     anyhow::bail!("Não foi possível resolver '{}'. Forneça um arquivo .json de commit ou um alias registrado.", target)
 }
 
+async fn service_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate()).expect("registrando SIGTERM");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_tracing();
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Service { command } => match command {
+            ServiceCommands::Configure {
+                kind,
+                config,
+                working_dir,
+                data_dir,
+                listen,
+                tls_cert,
+                tls_key,
+                bootstrap,
+                relays,
+            } => {
+                #[cfg(not(feature = "network"))]
+                if matches!(kind, ServiceKindArg::Daemon) {
+                    anyhow::bail!(
+                        "configure o daemon com um binário compilado com --features network"
+                    );
+                }
+                let kind = match kind {
+                    ServiceKindArg::Registry => service::ServiceKind::Registry,
+                    ServiceKindArg::Daemon => service::ServiceKind::Daemon,
+                };
+                let config_data = service::ServiceConfig {
+                    version: 1,
+                    kind,
+                    working_dir,
+                    data_dir,
+                    listen,
+                    tls_cert,
+                    tls_key,
+                    bootstrap,
+                    relays,
+                };
+                config_data.write_restricted(&config)?;
+                println!(
+                    "Configuração de serviço privada gravada em {}",
+                    config.display()
+                );
+            }
+            ServiceCommands::Unit {
+                config,
+                format,
+                binary,
+                output,
+            } => {
+                let format = match format {
+                    ServiceUnitFormat::Systemd => "systemd",
+                    ServiceUnitFormat::Launchd => "launchd",
+                };
+                let binary = binary.unwrap_or(std::env::current_exe()?);
+                let unit = service::render_unit(&config, &binary, format)?;
+                if let Some(output) = output {
+                    fs::write(&output, unit)?;
+                    println!("Unit gravado em {}", output.display());
+                } else {
+                    print!("{unit}");
+                }
+            }
+            ServiceCommands::Run { config } => {
+                service::run(&config, service_shutdown_signal()).await?;
+            }
+            ServiceCommands::Host { config } => {
+                #[cfg(windows)]
+                service::windows::dispatch(&config)?;
+                #[cfg(not(windows))]
+                anyhow::bail!("service host está disponível somente no Windows");
+            }
+        },
+        Commands::Registry { command } => match command {
+            RegistryCommands::Serve {
+                listen,
+                data_dir,
+                tls_cert,
+                tls_key,
+            } => {
+                let data_dir = data_dir.unwrap_or_else(naming::default_data_dir);
+                naming::serve(listen, &data_dir, tls_cert.as_deref(), tls_key.as_deref()).await?;
+            }
+            RegistryCommands::Resolve {
+                name,
+                registry,
+                registry_key,
+                registry_ca,
+                registry_tls,
+                namespace,
+            } => {
+                let record = naming::resolve_name(
+                    &registry,
+                    &registry_key,
+                    registry_ca.as_deref(),
+                    registry_tls,
+                    &name,
+                    &namespace,
+                )
+                .await?;
+                println!("{} -> {}", record.qualified(), record.target_address);
+            }
+        },
+        Commands::Server { command } => match command {
+            ServerCommands::Setup {
+                registry,
+                registry_key,
+                registry_ca,
+                registry_tls,
+                name,
+                recovery_key,
+                namespace,
+            } => {
+                setup_server(
+                    registry,
+                    registry_key,
+                    registry_ca,
+                    registry_tls,
+                    recovery_key,
+                    name,
+                    namespace,
+                )
+                .await?
+            }
+            ServerCommands::RecoveryKey { command } => match command {
+                RecoveryKeyCommands::Generate { out } => {
+                    let recovery = generate_recovery_key(&out)?;
+                    println!("Chave de recuperação criada em {}", out.display());
+                    println!("Chave pública: {}", recovery.public_key_hex);
+                    println!("Faça backup offline seguro; não copie a chave privada para o dispositivo servidor.");
+                }
+            },
+            ServerCommands::SetRecoveryKey {
+                registry,
+                registry_key,
+                registry_ca,
+                registry_tls,
+                recovery_key,
+                name,
+                namespace,
+            } => {
+                let identity = read_server_identity()?;
+                let recovery = read_recovery_identity(&recovery_key)?;
+                let current = naming::resolve_name(
+                    &registry,
+                    &registry_key,
+                    registry_ca.as_deref(),
+                    registry_tls,
+                    &name,
+                    &namespace,
+                )
+                .await?;
+                let updated = naming::set_recovery_key(
+                    &registry,
+                    &registry_key,
+                    registry_ca.as_deref(),
+                    registry_tls,
+                    &identity,
+                    &name,
+                    &namespace,
+                    &recovery.public_key_hex,
+                    current.version,
+                )
+                .await?;
+                persist_server_update(&identity, &updated, registry, registry_key)?;
+                println!(
+                    "Chave de recuperação associada à versão {}.",
+                    updated.version
+                );
+            }
+            ServerCommands::Recover {
+                registry,
+                registry_key,
+                registry_ca,
+                registry_tls,
+                recovery_key,
+                name,
+                namespace,
+            } => {
+                let recovery = read_recovery_identity(&recovery_key)?;
+                let current = naming::resolve_name(
+                    &registry,
+                    &registry_key,
+                    registry_ca.as_deref(),
+                    registry_tls,
+                    &name,
+                    &namespace,
+                )
+                .await?;
+                confirm_server_recovery(&current.qualified(), cli.yes)?;
+                let identity = RepoIdentity::generate(None);
+                let updated = naming::recover_name(
+                    &registry,
+                    &registry_key,
+                    registry_ca.as_deref(),
+                    registry_tls,
+                    &recovery,
+                    &identity,
+                    &name,
+                    &namespace,
+                    current.version,
+                )
+                .await?;
+                persist_server_update(&identity, &updated, registry, registry_key)?;
+                println!("Recuperação concluída: {}", updated.target_address);
+                println!("A identidade atual foi substituída; restaure/clone o conteúdo do repositório conforme necessário.");
+            }
+            ServerCommands::Transfer {
+                registry,
+                registry_key,
+                registry_ca,
+                registry_tls,
+                new_identity: new_identity_path,
+                recovery_key,
+                name,
+                namespace,
+            } => {
+                let identity = read_server_identity()?;
+                let new_identity: RepoIdentity = fsutil::read_private_json(&new_identity_path)
+                    .context("não foi possível ler a nova identidade")?;
+                naming::validate_secret_identity(&new_identity)?;
+                let recovery = read_recovery_identity(&recovery_key)?;
+                let current = naming::resolve_name(
+                    &registry,
+                    &registry_key,
+                    registry_ca.as_deref(),
+                    registry_tls,
+                    &name,
+                    &namespace,
+                )
+                .await?;
+                let updated = naming::transfer_name(
+                    &registry,
+                    &registry_key,
+                    registry_ca.as_deref(),
+                    registry_tls,
+                    &identity,
+                    &new_identity,
+                    &recovery,
+                    &name,
+                    &namespace,
+                    current.version,
+                )
+                .await?;
+                persist_server_update(&new_identity, &updated, registry, registry_key)?;
+                println!("Transferência concluída para {}.", updated.target_address);
+            }
+            ServerCommands::Status => {
+                let config_path = server_config_path();
+                if !config_path.exists() {
+                    anyhow::bail!("Nó ainda não configurado. Execute `p2pgit server setup`.");
+                }
+                let config: ServerConfig = serde_json::from_slice(&fs::read(config_path)?)?;
+                let identity = read_server_identity()?;
+                if identity.onion_like_address != config.address {
+                    anyhow::bail!("a identidade atual não corresponde ao registro do servidor");
+                }
+                println!("Nome: {}.{}", config.name, config.namespace);
+                println!(
+                    "Endereço p2pgit (formato inspirado no Tor): {}",
+                    config.address
+                );
+                println!("Registry: {}", config.registry);
+            }
+        },
         Commands::Init { alias } => {
             if Path::new(IDENTITY_FILE).exists() {
                 anyhow::bail!("Já existe um repositório deste diretório.");
@@ -600,18 +1323,8 @@ async fn main() -> anyhow::Result<()> {
 
             let id = RepoIdentity::generate(alias.clone());
             fs::create_dir_all(".p2pgit")?;
-            fs::write(IDENTITY_FILE, serde_json::to_string_pretty(&id)?)?;
-
-            // Protege a identidade com permissões 600 (somente dono).
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = fs::metadata(IDENTITY_FILE) {
-                    let mut perm = meta.permissions();
-                    perm.set_mode(0o600);
-                    let _ = fs::set_permissions(IDENTITY_FILE, perm);
-                }
-            }
+            fsutil::atomic_write(Path::new(IDENTITY_FILE), &serde_json::to_vec_pretty(&id)?)?;
+            fsutil::restrict_owner_readwrite(Path::new(IDENTITY_FILE))?;
 
             // Arquivos padrão `.binary` e `.p2pdeps`.
             let default_binaries: Vec<BinaryManifestEntry> = vec![];
@@ -623,7 +1336,7 @@ async fn main() -> anyhow::Result<()> {
             fs::write(DEPS_FILE, serde_json::to_string_pretty(&default_deps)?)?;
 
             info!("Repositório inicializado com sucesso!");
-            info!("Endereço Tor-style : {}", id.onion_like_address);
+            info!("Endereço p2pgit (formato Tor): {}", id.onion_like_address);
             info!("Chave Pública      : {}", id.public_key_hex);
             info!(
                 "Chave Privada      : [SALVA EM {} - NÃO COMPARTILHE]",
@@ -647,6 +1360,7 @@ async fn main() -> anyhow::Result<()> {
             alias,
             namespace,
             bootstrap,
+            relays,
         } => {
             let id = read_identity()?;
             let record = AliasRecord::new(&id, &alias, &namespace)?;
@@ -666,13 +1380,13 @@ async fn main() -> anyhow::Result<()> {
                 } else {
                     bootstrap
                 };
-                match p2p::publish_alias(&id, &alias, &namespace, &boot).await {
+                match p2p::publish_alias(&id, &alias, &namespace, &boot, &relays).await {
                     Ok(()) => {}
                     Err(e) => warn!("[DHT] alias não publicado agora: {}", e),
                 }
             }
             #[cfg(not(feature = "network"))]
-            let _ = bootstrap;
+            let _ = (bootstrap, relays);
         }
 
         Commands::Commit {
@@ -795,7 +1509,12 @@ async fn main() -> anyhow::Result<()> {
         Commands::Clone {
             target,
             out,
+            registry,
+            registry_key,
+            registry_ca,
+            registry_tls,
             bootstrap,
+            relays,
             depth,
         } => {
             let policy = resolve_policy(cli.strict, cli.yes);
@@ -809,12 +1528,41 @@ async fn main() -> anyhow::Result<()> {
 
                 // Fase 3: monta dependências (a DHT continua disponível).
                 #[cfg(feature = "network")]
-                let _ =
-                    mount_cloned_dependencies(&commit, out_path, &bootstrap, policy, depth).await;
+                let _ = mount_cloned_dependencies(
+                    &commit, out_path, &bootstrap, &relays, policy, depth,
+                )
+                .await;
                 #[cfg(not(feature = "network"))]
-                let _ = depth;
+                let _ = (depth, relays);
                 return Ok(());
             }
+
+            let target = match (registry, registry_key) {
+                (Some(registry), Some(registry_key))
+                    if RepoIdentity::verify_address(&target).is_err() =>
+                {
+                    let record = naming::resolve_name(
+                        &registry,
+                        &registry_key,
+                        registry_ca.as_deref(),
+                        registry_tls,
+                        &target,
+                        DEFAULT_CLIENT_NAMESPACE,
+                    )
+                    .await?;
+                    info!(
+                        "Nome resolvido: {} -> {}",
+                        record.qualified(),
+                        record.target_address
+                    );
+                    record.target_address
+                }
+                (None, None) => target,
+                _ if RepoIdentity::verify_address(&target).is_ok() => target,
+                _ => anyhow::bail!(
+                    "Informe --registry e --registry-key para resolver um nome amigável."
+                ),
+            };
 
             // 2. Feature network: tenta a DHT (endereço .p2pgit ou alias BEP-44).
             //    fetch_commit valida CADA registro com validate_commit_record.
@@ -825,7 +1573,7 @@ async fn main() -> anyhow::Result<()> {
                 } else {
                     bootstrap
                 };
-                match p2p::fetch_commit(&target, &boot, policy).await {
+                match p2p::fetch_commit(&target, &boot, &relays, policy).await {
                     Ok(fetched) => {
                         // Guard de segurança com base no diretório de saída.
                         client_download_guard_at(&fetched.head, policy, out_path)?;
@@ -858,6 +1606,7 @@ async fn main() -> anyhow::Result<()> {
                             &fetched.head,
                             out_path,
                             &boot,
+                            &relays,
                             policy,
                             depth,
                         )
@@ -870,7 +1619,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             #[cfg(not(feature = "network"))]
-            let _ = bootstrap;
+            let _ = (bootstrap, relays);
 
             // 3. Fallback local: registro de aliases ou commits locais.
             let commit_path = resolve_target(&target)?;
@@ -883,6 +1632,7 @@ async fn main() -> anyhow::Result<()> {
             target_address,
             out,
             bootstrap,
+            relays,
         } => {
             let id = read_identity()?;
 
@@ -932,8 +1682,8 @@ async fn main() -> anyhow::Result<()> {
                 } else {
                     bootstrap
                 };
-                match p2p::resolve_target_address(&target_address, &boot).await {
-                    Ok(address) => match p2p::publish_pr(&address, &pr, &boot).await {
+                match p2p::resolve_target_address(&target_address, &boot, &relays).await {
+                    Ok(address) => match p2p::publish_pr(&address, &pr, &boot, &relays).await {
                         Ok(()) => info!(
                             "PR publicado na rede: registro '{}' + tópico '{}'",
                             p2p::pr_record_key(&address, &pr.pr_id),
@@ -951,7 +1701,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             #[cfg(not(feature = "network"))]
-            let _ = bootstrap;
+            let _ = (bootstrap, relays);
         }
 
         Commands::ApprovePr { pr_file } => {
@@ -1067,7 +1817,7 @@ async fn main() -> anyhow::Result<()> {
             );
         }
 
-        Commands::ListPrs { bootstrap } => {
+        Commands::ListPrs { bootstrap, relays } => {
             let id = read_identity()?;
 
             // 1. Inbox local (PRs recebidos pelo daemon via gossipsub).
@@ -1084,7 +1834,7 @@ async fn main() -> anyhow::Result<()> {
                 } else {
                     bootstrap
                 };
-                match p2p::list_prs(&id.onion_like_address, &boot).await {
+                match p2p::list_prs(&id.onion_like_address, &boot, &relays).await {
                     Ok(prs) => prs,
                     Err(e) => {
                         warn!("[pr] índice de PRs não consultado: {}", e);
@@ -1094,7 +1844,7 @@ async fn main() -> anyhow::Result<()> {
             };
             #[cfg(not(feature = "network"))]
             let from_dht: Vec<PullRequest> = {
-                let _ = bootstrap;
+                let _ = (bootstrap, relays);
                 Vec::new()
             };
 
@@ -1299,6 +2049,7 @@ async fn main() -> anyhow::Result<()> {
             mount,
             name,
             bootstrap,
+            relays,
         } => {
             read_identity()?; // precisa de repositório inicializado
 
@@ -1326,11 +2077,11 @@ async fn main() -> anyhow::Result<()> {
                         } else {
                             bootstrap.clone()
                         };
-                        p2p::resolve_target_address(&target, &boot).await?
+                        p2p::resolve_target_address(&target, &boot, &relays).await?
                     }
                     #[cfg(not(feature = "network"))]
                     {
-                        let _ = &bootstrap;
+                        let _ = (&bootstrap, &relays);
                         anyhow::bail!(
                                 "'{target}' não é endereço válido nem alias local — resolva alias pela DHT compilando com --features network (ou informe o endereço)."
                             );
@@ -1356,7 +2107,8 @@ async fn main() -> anyhow::Result<()> {
                         } else {
                             bootstrap.clone()
                         };
-                        let fetched = p2p::fetch_commit(&target_address, &boot, policy).await?;
+                        let fetched =
+                            p2p::fetch_commit(&target_address, &boot, &relays, policy).await?;
                         let head_hash = fetched.head.compute_hash();
                         info!(
                             "HEAD atual de {} resolvido: {}",
@@ -1367,7 +2119,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                     #[cfg(not(feature = "network"))]
                     {
-                        let _ = &bootstrap;
+                        let _ = (&bootstrap, &relays);
                         anyhow::bail!(
                             "sem --pin é preciso resolver o HEAD do alvo na DHT — compile com --features network."
                         );
@@ -1409,14 +2161,14 @@ async fn main() -> anyhow::Result<()> {
         }
 
         #[cfg(feature = "network")]
-        Commands::Daemon { bootstrap } => {
+        Commands::Daemon { bootstrap, relays } => {
             // Bootstrap padrão: ~/.p2pgit/bootstrap.txt quando não informado.
             let boot = if bootstrap.is_empty() {
                 p2p::default_bootstrap()
             } else {
                 bootstrap
             };
-            p2p::run_dht(boot).await?;
+            p2p::run_dht(boot, relays).await?;
         }
     }
 
