@@ -20,6 +20,7 @@ import (
 )
 
 type desktop struct {
+	setup                    *onboarding
 	app                      fyne.App
 	window                   fyne.Window
 	backend                  backend
@@ -161,6 +162,11 @@ func (d *desktop) build() fyne.CanvasObject {
 		widget.NewButtonWithIcon("Rede DHT", theme.ComputerIcon(), d.networkDialog),
 		widget.NewButtonWithIcon("Configurações", theme.SettingsIcon(), d.settingsDialog),
 	)
+	for _, object := range navigation.Objects {
+		if button, ok := object.(*widget.Button); ok {
+			button.Alignment = widget.ButtonAlignLeading
+		}
+	}
 	side := container.NewBorder(container.NewVBox(repoLogo(), header, widget.NewSeparator(), navigation),
 		card(container.NewVBox(d.identity, d.counts, d.nodeLabel)), nil, nil, layout.NewSpacer())
 	sidebar := container.NewStack(canvas.NewRectangle(panel), container.NewPadded(fixed(235, 0, side)))

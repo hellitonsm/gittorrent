@@ -2,10 +2,14 @@
 
 MVP de um sistema de controle de versão P2P que combina:
 
-- **Git**: DAG de commits (cada commit aponta para o `parent_hash`).
+- **Git**: DAG de commits, com `parent_hash` e um segundo pai nos merges.
 - **BitTorrent/DHT**: distribuição sem servidor central (Kademlia via libp2p).
 - **Identidade p2pgit**: endereço derivado da chave pública, inspirado no formato Tor (Base32 + checksum + versão, sufixo `.p2pgit`); não usa a rede Tor.
-- **Bitcoin**: cada commit é assinado com Ed25519 pela chave privada do dono.
+- **Assinaturas**: cada commit é assinado com Ed25519 pela identidade do repositório. Repositórios e forks também têm declarações de criação assinadas; PRs incluem a cadeia de origem verificável.
+
+Veja [Assinaturas, autoria e origem](#assinaturas-autoria-e-origem) e a
+[auditoria do núcleo](docs/AUDITORIA-PROVENIENCIA.md) para as garantias atuais,
+correções aplicadas e limites de confiança.
 
 ## Requisitos
 
@@ -26,8 +30,8 @@ O binário fica em `target/debug/git_torrent`.
 ## Interface gráfica em Go
 
 A janela nativa usa Go/Fyne, com tema escuro, barra lateral, tabela de repositórios,
-histórico de commits e abas de arquivos e atividade. O backend Rust assina as
-operações e protege a chave principal local.
+histórico de commits e abas de arquivos e atividade. O backend Rust assina os
+commits, declarações de criação e PRs e protege a chave principal local.
 
 Requisitos de compilação da GUI: Go 1.22+, compilador C e bibliotecas de desenvolvimento
 OpenGL/X11. Em Ubuntu/Mint, instale `build-essential libgl1-mesa-dev xorg-dev`.
@@ -50,17 +54,34 @@ A aba **Atividade** registra os retornos do backend, incluindo falhas de publica
 As métricas de peers, velocidade e geolocalização dependem de telemetria adicional
 do backend. A janela mostra o estado do processo do nó DHT.
 
-No primeiro acesso, **Criar chave e continuar** salva a chave principal em
-`~/.p2pgit/desktop/profile.json`. A opção de senha vem marcada. Quando habilitada,
-o perfil usa PBKDF2-HMAC-SHA-256 (600.000 iterações, salt aleatório) e AES-256-GCM.
-A senha vale para a sessão até **Bloquear** ou fechar a janela. Sem senha, o perfil
-fica protegido pelas permissões de arquivo do sistema. Guarde uma cópia do perfil,
-da senha e da pasta `.p2pgit` de cada projeto para restaurar as chaves de assinatura.
-Repositórios já criados pela CLI continuam usando suas chaves originais.
+Na primeira execução, o assistente apresenta a identidade local antes de criar
+qualquer arquivo de chave:
+
+1. **Introdução** explica como a chave assina os projetos e permite gerar uma identidade ou restaurar palavras existentes.
+2. **Palavras de recuperação** mostra 24 palavras em inglês, numeradas. É possível anotar ou salvar um arquivo de texto privado.
+3. **Proteção local** permite escolher uma senha opcional. A chave só é persistida nesta etapa, em `~/.p2pgit/desktop/profile.json`.
+4. **Backup** permite salvar uma cópia do arquivo da chave em outra pasta, preservando a criptografia escolhida.
+
+As palavras usam a lista e o checksum do
+[BIP-39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki), codificando
+diretamente os 256 bits da chave principal do GitTorrent. A aplicação não usa a
+etapa separada de derivação de seed de carteiras BIP-39. A senha local protege o
+arquivo com PBKDF2-HMAC-SHA-256 (600.000 iterações, salt aleatório) e AES-256-GCM,
+e é independente das palavras. É possível restaurar a mesma chave em uma
+instalação sem perfil usando as palavras e uma senha nova.
+
+Um arquivo de palavras contém a chave sem criptografia. Guarde-o offline e em
+local privado. A exportação recusa substituir arquivos existentes e exige um
+destino fora das pastas dos repositórios, para evitar incluir segredos em commits.
+Preserve também a pasta `.p2pgit` de cada projeto, que contém os identificadores
+necessários para restaurar seus endereços e assinaturas. Em **Identidade e chave**,
+perfis existentes também podem mostrar as palavras e exportar backups. As chaves
+individuais de repositórios criados com `init` continuam nos próprios projetos e
+precisam de backup separado.
 
 1. Em **Novo repositório**, escolha a pasta pai e dê um nome ao projeto. Cada repositório recebe seu próprio endereço.
 2. Edite os arquivos na pasta criada, informe a mensagem e clique em **Fazer commit** para assinar o estado atual.
-3. Em **Fazer fork**, escolha um repositório local com commit, um arquivo de commit assinado ou, na versão com rede, um endereço P2P. O fork parte do snapshot verificado e conserva esse commit como base.
+3. Em **Fazer fork**, escolha um repositório local com commit, um arquivo de commit assinado ou, na versão com rede, um endereço P2P. O fork conserva a assinatura original, gera sua declaração assinada de origem e um commit inicial próprio ligado à base. A pasta de origem precisa ter histórico completo e identidade compatível com o HEAD; arquivos portáteis devem incluir a cadeia, usando `export`.
 4. Faça um commit no fork. **Criar pull request** já traz o endereço da origem e permite escolher onde salvar o PR assinado. Na versão local, entregue esse JSON ao mantenedor para uso com `approve-pr`. Na versão com rede, a janela também mostra o resultado da tentativa de publicação.
 
 ## Comandos
@@ -76,17 +97,20 @@ Repositórios já criados pela CLI continuam usando suas chaves originais.
 | `p2pgit server status` | Exibe o nome central e o endereço `.p2pgit` configurados no diretório atual. |
 | `p2pgit registry resolve <nome> --registry <host:porta> --registry-key <hex> [--registry-ca <ca.pem>] [--registry-tls]` | Resolve um nome usando TLS remoto e valida certificado, hostname e assinatura. |
 | `p2pgit init --alias <nome>` | Cria o repositório, gera chave pública/privada, endereço `.p2pgit`, os manifests `.binary` e `.p2pdeps`, e registra o alias. |
+| `p2pgit new <pasta-nova>` | Cria um repositório com identidade derivada do perfil e declaração de criação assinada. |
+| `p2pgit fork <pasta\|commit.json\|endereço> --out <pasta-nova>` | Valida a cadeia da origem e cria identidade, declaração e commit inicial assinados, vinculados à base. Aceita pasta, bundle exportado ou endereço P2P. |
 | `p2pgit register-alias <alias> [--namespace open.p2pgit] [--bootstrap <addr>...] [--relay <multiaddr>...]` | Cria e assina um registro de alias (BEP-44 style); com a feature `network`, publica na DHT. |
 | `p2pgit commit -m "msg" [--force-text]` | Empacota **recursivamente** os arquivos de texto do diretório atual (respeita `.p2pgitignore`) em um commit assinado (limite rígido de 512 KB), com `parent_hash` = HEAD. |
-| `p2pgit log` | Lista o histórico seguindo a cadeia `parent_hash` (HEAD → raiz). |
+| `p2pgit log` | Valida e lista o grafo completo, seguindo `parent_hash` e `merge_parents`. |
 | `p2pgit show [hash]` | Mostra detalhes e arquivos de um commit (padrão: HEAD). |
-| `p2pgit checkout <hash>` | Restaura o diretório de trabalho em um commit antigo (HEAD detached), com todas as validações de segurança. |
+| `p2pgit checkout <hash>` | Exige um histórico completo e válido, verifica o snapshot e restaura o diretório de trabalho (HEAD detached). |
 | `p2pgit clone <alvo> [--registry <host:porta> --registry-key <hex> --registry-ca <ca.pem>] [--registry-tls] [--out clone] [--bootstrap <addr>...] [--relay <multiaddr>...] [--depth N]` | Valida e clona um commit (arquivo `.json`, endereço `.p2pgit` ou alias); resolução remota usa TLS. |
-| `p2pgit create-pr <endereço> [--out pr.json] [--bootstrap <addr>...] [--relay <multiaddr>...]` | Gera um Pull Request **assinado pela chave do fork** e, com a feature `network`, publica na DHT (`pr:<alvo>#<id>` + índice `<alvo>#prs`) e no gossipsub. Se recusado, o fork permanece válido. |
-| `p2pgit approve-pr <pr.json>` | Verifica assinatura do PR, destinatário, autor do commit, **conflitos de arquivos** e se o fork está desatualizado; faz merge 3-way trivial e aplica no diretório de trabalho. |
-| `p2pgit list-prs [--bootstrap <addr>...] [--relay <multiaddr>...]` | Lista os PRs válidos deste repositório (índice na DHT + inbox do daemon), revalidando cada assinatura. |
+| `p2pgit create-pr <endereço> [--out pr.json] [--bootstrap <addr>...] [--relay <multiaddr>...]` | Gera um PR v2 **assinado pela chave do fork**, com prova de ancestralidade; o arquivo padrão fica em `.p2pgit/outbox/`. Com a feature `network`, publica na DHT (`pr:<alvo>#<id>` + índice `<alvo>#prs`) e no gossipsub. Se recusado, o fork permanece válido. |
+| `p2pgit approve-pr <pr.json>` | Exige assinaturas e ancestralidade válidas, base no histórico do destino e arquivos locais sem alterações conflitantes; preserva os objetos recebidos e assina um merge com dois pais. Recusa dados ausentes e conflitos. |
+| `p2pgit list-prs [--bootstrap <addr>...] [--relay <multiaddr>...]` | Lista PRs v2 do destino, revalidando assinaturas e provas de ancestralidade (índice DHT + inbox). |
 | `p2pgit status` | Mostra endereço, chave pública, HEAD e aliases. |
-| `p2pgit verify <endereço\|commit.json>` | Valida a checksum do endereço ou a assinatura do commit. |
+| `p2pgit verify <endereço\|commit.json\|bundle.json\|pasta> [--owner <endereço>] [--chain]` | Verifica o signatário esperado e, com `--chain` ou uma pasta, todo o grafo de origem. Um JSON de commit isolado continua permitindo verificar apenas o snapshot. |
+| `p2pgit export --out <bundle.json>` | Exporta HEAD e ancestrais assinados, sem chaves privadas, para verificar/clonar/criar forks em outra máquina; não substitui um destino existente. |
 | `p2pgit check-binary <arquivo> <md5>` | Valida o MD5 de um binário baixado contra o manifesto `.binary`. |
 | `p2pgit add-binary <arquivo> [--description ...] [--torrent-infohash <40hex>]` | Registra o binário no manifesto `.binary` com MD5 **e SHA-256** calculados (o binário sai do commit de código puro). |
 | `p2pgit fetch-binaries [--out-dir binaries]` | Baixa via magnet (`aria2c`) os binários com `torrent_infohash` e valida MD5/SHA-256; grava o resultado em `.p2pgit/binaries.lock`. |
@@ -102,6 +126,53 @@ Flags globais de segurança (aplicam-se a `clone`, `checkout`, `approve-pr` e `v
 | `--yes` | Alerta e prossegue (modo não-interativo). |
 
 Em TTY não-interativo (scripts/daemon) o padrão é negar tudo automaticamente.
+
+## Assinaturas, autoria e origem
+
+O protocolo v2 assina a criação de cada repositório e fork em
+`.p2pgit/origin.json`. Nos forks, essa declaração liga a nova identidade ao
+endereço de origem e ao hash da base. O fork conserva os commits herdados e
+cria um commit inicial próprio; seus commits seguintes carregam a mesma
+origem assinada. `status` e a GUI obtêm o upstream dessa declaração, sem confiar
+no arquivo de texto legado `.p2pgit/upstream`.
+
+Cada commit assina conteúdo, metadados, origem e pais. O PR v2 assina também o
+grafo de commits que comprova sua base. A aprovação exige essa base no histórico
+do destino, preserva todos os objetos e cria um merge assinado com o HEAD anterior
+como primeiro pai e a contribuição como segundo pai. Histórico ausente ou
+adulterado, conflitos e mudanças locais que seriam descartadas bloqueiam a
+aprovação antes da substituição dos arquivos.
+
+Na DHT, o HEAD continua vinculado à chave do endereço solicitado. Ancestrais são
+objetos imutáveis `object:<hash>`, buscados por hashes autenticados pelos pais,
+permitindo preservar autores diferentes sem permitir trocar o dono do HEAD.
+HEADs novos têm sequência assinada; o cache local recusa retrocessos depois de
+conhecê-los. Aliases livres conferem nome consultado e chave do destino e fixam
+o primeiro proprietário observado; não oferecem exclusividade global.
+
+Para conferir um projeto recebido usando um endereço conhecido por outro canal:
+
+```bash
+git_torrent verify /caminho/do/projeto --chain --owner <endereço-esperado>
+git_torrent export --out /caminho/fora/do/projeto/projeto.json
+git_torrent verify /caminho/fora/do/projeto/projeto.json --chain --owner <endereço-esperado>
+```
+
+Assinaturas comprovam controle das chaves e integridade da cadeia, em relação a
+uma identidade esperada. Não certificam identidade civil, direitos autorais,
+primeira publicação ou que um HEAD visto pela primeira vez seja o mais recente.
+As identidades derivadas do perfil continuam distintas por projeto; não há um
+certificado público de identidade pessoal comum.
+
+**Migração:** hashes e assinaturas dos commits legados permanecem válidos. Um
+novo commit pode adicionar a declaração assinada sem reescrever os antigos,
+desde que todos os ancestrais estejam presentes. PRs antigos sem prova de origem
+são recusados e devem ser gerados novamente. Um merge antigo com objetos
+faltantes exige restaurá-los de backup antes de continuar. Clientes antigos não
+validam os novos formatos; atualize os peers que colaboram pelo protocolo v2.
+
+Consulte a [especificação do protocolo](docs/PROTOCOLO.md) e o
+[resultado da auditoria e correções](docs/AUDITORIA-PROVENIENCIA.md).
 
 ## Registry central de nomes
 
@@ -344,17 +415,19 @@ cd meu-fork && git_torrent init --alias meu-fork
 # 2. Trabalhar e publicar o PR (registro na DHT + gossip)
 editar arquivos...
 git_torrent commit -m "minha contribuição"
-git_torrent create-pr <endereço-do-original> --bootstrap <nó>
+git_torrent create-pr <endereço-do-original> --out /caminho/pr.json --bootstrap <nó>
 
 # 3. No repositório original (com o daemon rodando):
 git_torrent list-prs --bootstrap <nó>     # valida cada PR recebido
-git_torrent approve-pr pr_<id>.json      # merge 3-way + conflitos
+git_torrent approve-pr /caminho/pr.json  # verifica prova + merge 3-way
 ```
 
-O PR carrega o **ponto de divergência** (`base_commit_hash`), o que permite ao
-original detectar forks desatualizados e conflitos sem ter a cadeia do fork.
-Conflitos (mesmo arquivo alterado dos dois lados) são recusados para
-resolução manual; o merge nunca sobrescreve arquivos que só o autor mudou.
+O PR contém o **ponto de divergência comprovado** (`base_commit_hash`) e os
+commits assinados da cadeia. A aprovação recusa bases não alcançáveis no
+histórico do destino e históricos incompletos. Alterações independentes são
+preservadas; conflitos em arquivos ou manifests exigem resolução manual.
+Mudanças locais sem commit e arquivos não rastreados que seriam substituídos
+também bloqueiam a operação. O merge conserva os dois pais e os objetos do fork.
 
 ## `.p2pdeps` — repositórios essenciais linkados
 
@@ -395,7 +468,9 @@ src/
 ├── identity.rs   # Ed25519, endereço inspirado no Tor, assinatura/verificação
 ├── sanitizer.rs  # filtro anti-binário e anti-Base64
 ├── repo.rs       # Commit (512 KB), .binary, .p2pdeps, PullRequest, MD5
-├── network.rs    # AliasRecord, AliasRegistry local, client_download_guard
+├── provenance.rs # declarações de origem e validação do grafo assinado
+├── trust.rs      # HEADs com sequência e cache de confiança
+├── network.rs    # validação de objetos, HEADs, aliases e snapshots
 ├── p2p.rs        # transporte libp2p (Kademlia + Gossipsub) — feature "network"
 └── main.rs       # CLI (clap) e fluxo completo
 ```
@@ -403,16 +478,16 @@ src/
 ## Estado do MVP / próximos passos
 
 - A resolução de aliases e commits no MVP local usa um registro em `.p2pgit/aliases.json` e arquivos de commit locais (indexados pelo hash SHA-256 completo).
-- **Rede real (feature `network`) — Fase 1 concluída:** o `daemon` publica o repositório local na DHT Kademlia (`kad::Record`), o `clone` busca o HEAD e o histórico completo (`endereço` + `endereço#hash`) com validação em `validate_commit_record`, e o `register-alias` publica um registro mutável assinado (BEP-44, com `seq`). Aliases também são resolvidos na DHT.
+- **Rede real (feature `network`):** o daemon publica objetos imutáveis e HEADs com sequência assinada. O clone valida todo o grafo disponível entre identidades e recusa históricos incompletos; dependências continuam fixadas por hash e dono. Aliases livres usam validação de consulta e cache de proprietário/sequência.
 - O transporte usa libp2p com `identify`: sem ele o kad fica em modo *Client* e ignora os requests dos pares (veja `docs/GUIA-IMPLEMENTACAO.md`, "Armadilhas reais encontradas na Fase 1").
 - Bootstrap padrão lido de `~/.p2pgit/bootstrap.txt` (um multiaddr por linha) ou da flag `--bootstrap`.
 - PRs são assinados pela chave do fork (`PullRequest::create`) e `approve-pr` valida assinatura, destinatário e correspondência autor-do-PR ↔ autor-do-commit antes de aceitar.
 - O hash do commit é canônico (JSON serializado com vetores ordenados, sem assinatura) e cobre todos os campos, inclusive `mount_path` e `torrent_infohash`.
 - A busca de binários por `infohash` em trackers/DHT BitTorrent e a verificação automática pós-download ainda são responsabilidade do cliente/usuário (use `check-binary`).
-- O merge de PRs re-assina a árvore proposta como um novo commit filho do commit do fork, preservando o DAG.
+- O merge assina o snapshot com dois pais: HEAD anterior e commit proposto. A cadeia recebida é persistida antes de publicar o novo HEAD.
 - **Binários via BitTorrent — Fase 2 concluída:** `add-binary` grava MD5 + SHA-256 + infohash no `.binary`; `fetch-binaries` baixa via magnet (`aria2c`) e valida a integridade; o guard do clone verifica `binaries/<file_path>` (ausente → aviso, divergente → bloqueio).
 - **Dependências `.p2pdeps` — Fase 3 concluída:** `add-dep` fixa um commit por hash (ou resolve o HEAD na DHT); o clone monta cada dependência em `<mount_path>` com recursão (`--depth`) e detecção de ciclo, registrando tudo em `.p2pgit/deps.lock`.
-- **PRs pela rede — Fase 4 concluída:** `create-pr` publica o PR na DHT (registro + índice `<alvo>#prs`, já que Kademlia não busca por prefixo) e no gossipsub; o `daemon` recebe PRs do seu tópico em `.p2pgit/inbox-prs.json`; `list-prs` lista e revalida; `approve-pr` recusa conflitos, avisa sobre forks desatualizados e faz merge 3-way sem reverter mudanças suas.
+- **PRs pela rede:** PRs v2 carregam assinaturas e ancestralidade e são publicados em registro DHT e tópico `p2pgit/pr/<alvo>/v2`. Inbox e listagem validam toda a prova. O índice compartilhado ainda usa união com retry, sem garantia transacional de descoberta sob concorrência; assinaturas não garantem disponibilidade.
 - **Traversal NAT — Fase 3 concluída:** AutoNAT, cliente relay Circuit Relay v2 e DCUtR são opcionais na feature `network`; `--relay` aceita somente multiaddrs TCP com PeerId validável, sem relay público embutido. Os listeners diretos continuam disponíveis e endereços de circuito só entram na lista após confirmação do libp2p. Não há integração de relay-server fornecida pelo projeto nem validação de NAT real entre redes. Consulte `docs/GUIA-IMPLEMENTACAO.md`.
 - Próximos passos planejados: ver `docs/GUIA-IMPLEMENTACAO.md` (Fase 4 — endurecimento e produção).
 

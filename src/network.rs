@@ -24,6 +24,71 @@ pub fn commit_record_key(address: &str, hash: Option<&str>) -> String {
     }
 }
 
+/// Immutable, content-addressed object. Authority comes from authenticated parent hashes.
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+pub fn object_record_key(hash: &str) -> String {
+    format!("object:{hash}")
+}
+
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+pub fn validate_object_record(
+    hash: &str,
+    value: &[u8],
+    policy: GuardPolicy,
+) -> anyhow::Result<Commit> {
+    anyhow::ensure!(
+        crate::provenance::valid_hash(hash) && value.len() <= crate::provenance::MAX_OBJECT_BYTES,
+        "Hash ou tamanho de objeto inválido"
+    );
+    let commit: Commit = serde_json::from_slice(value)?;
+    anyhow::ensure!(
+        commit.compute_hash() == hash,
+        "Objeto não corresponde ao hash solicitado"
+    );
+    validate_commit_content(&commit, policy)?;
+    Ok(commit)
+}
+
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+pub fn decode_head_record(
+    address: &str,
+    value: &[u8],
+    policy: GuardPolicy,
+) -> anyhow::Result<(Commit, Option<crate::trust::HeadRecord>)> {
+    anyhow::ensure!(
+        value.len() <= crate::provenance::MAX_OBJECT_BYTES + 4096,
+        "HEAD excede limite"
+    );
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Input {
+        Head(crate::trust::HeadRecord),
+        Legacy(Commit),
+    }
+    let (commit, record) = match serde_json::from_slice(value)? {
+        Input::Head(record) => {
+            anyhow::ensure!(
+                record.is_valid() && record.address == address,
+                "Envelope de HEAD inválido"
+            );
+            (record.commit.clone(), Some(record))
+        }
+        Input::Legacy(commit) => {
+            anyhow::ensure!(
+                commit.origin.is_none(),
+                "HEAD v2 exige envelope assinado com sequência"
+            );
+            (commit, None)
+        }
+    };
+    anyhow::ensure!(
+        crate::provenance::address_key(address)? == commit.author_pubkey,
+        "HEAD publicado por outra identidade"
+    );
+    validate_commit_content(&commit, policy)?;
+    Ok((commit, record))
+}
+
 /// Chave do registro mutável de um alias: `alias:<namespace>:<alias>`.
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
 pub fn alias_record_key(namespace: &str, alias: &str) -> String {
@@ -53,6 +118,7 @@ pub enum GuardPolicy {
 
 /// Registro de Alias publicado na DHT e assinado pelo dono da chave.
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct AliasRecord {
     pub alias: String,          // ex: "meu-projeto"
     pub namespace: String,      // ex: "default.p2pgit" (padrão do cliente)
@@ -84,9 +150,21 @@ impl AliasRecord {
 
     pub fn is_valid(&self) -> bool {
         let payload = format!("{}:{}:{}", self.alias, self.namespace, self.target_address);
-        RepoIdentity::verify_signature(&self.pubkey_hex, payload.as_bytes(), &self.signature)
-            && RepoIdentity::verify_address(&self.target_address)
-                .is_ok_and(|key| hex::encode(key.to_bytes()).eq_ignore_ascii_case(&self.pubkey_hex))
+        let valid_label = |label: &str| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.as_bytes()[0].is_ascii_alphanumeric()
+                && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        valid_label(&self.alias)
+            && self.namespace.len() <= 253
+            && self.namespace.split('.').all(valid_label)
+            && crate::provenance::address_key(&self.target_address)
+                .is_ok_and(|key| key == self.pubkey_hex)
+            && RepoIdentity::verify_signature(&self.pubkey_hex, payload.as_bytes(), &self.signature)
     }
 
     /// Alias totalmente qualificado, ex: "meu-projeto.open.p2pgit".
@@ -107,7 +185,17 @@ impl AliasRegistry {
         if !path.exists() {
             return Ok(Self::default());
         }
-        Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
+        let registry: Self = crate::provenance::read_json(
+            std::fs::File::open(path)?,
+            crate::provenance::MAX_PROOF_BYTES,
+        )?;
+        for (name, record) in &registry.records {
+            anyhow::ensure!(
+                record.is_valid() && *name == record.qualified(),
+                "Registro local de alias adulterado"
+            );
+        }
+        Ok(registry)
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
@@ -165,7 +253,11 @@ pub fn client_download_guard_at(
     validate_existing_binaries(commit, root.as_ref())
 }
 
-fn validate_commit_content(commit: &Commit, policy: GuardPolicy) -> anyhow::Result<()> {
+pub(crate) fn validate_commit_content(commit: &Commit, policy: GuardPolicy) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        serde_json::to_vec(commit)?.len() <= crate::provenance::MAX_OBJECT_BYTES,
+        "Objeto de commit excede 2 MiB"
+    );
     // 1. Verifica assinatura criptográfica do commit.
     if !commit.is_signature_valid() {
         anyhow::bail!(
@@ -261,6 +353,7 @@ pub fn validate_existing_binaries(
 /// assinado pela chave do dono. Peers rejeitam `seq` menor que o conhecido.
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct AliasEnvelope {
     pub record: AliasRecord,
     pub seq: u64,
@@ -333,6 +426,10 @@ impl HeadAnnouncement {
     }
 
     pub fn new(id: &RepoIdentity, head_hash: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            crate::provenance::valid_hash(head_hash),
+            "Hash de anúncio inválido"
+        );
         let mut ann = Self {
             address: id.onion_like_address.clone(),
             head_hash: head_hash.to_string(),
@@ -346,7 +443,9 @@ impl HeadAnnouncement {
 
     pub fn is_valid(&self) -> bool {
         // Frescor (anti-replay) + endereço deriva da pubkey + assinatura.
-        if self.timestamp.abs_diff(now_secs()) > ANNOUNCE_MAX_AGE_SECS {
+        if !crate::provenance::valid_hash(&self.head_hash)
+            || self.timestamp.abs_diff(now_secs()) > ANNOUNCE_MAX_AGE_SECS
+        {
             return false;
         }
         match RepoIdentity::verify_address(&self.address) {
@@ -383,6 +482,9 @@ pub fn validate_commit_record(
     value: &[u8],
     policy: GuardPolicy,
 ) -> anyhow::Result<Commit> {
+    if !key.contains('#') {
+        return decode_head_record(key, value, policy).map(|(commit, _)| commit);
+    }
     let (address, expected_hash) = match key.split_once('#') {
         Some((a, h)) => (a, Some(h)),
         None => (key, None),
@@ -511,8 +613,60 @@ mod tests {
     }
 
     #[test]
+    fn alias_rejects_a_valid_signature_by_someone_other_than_target_owner() {
+        let attacker = RepoIdentity::generate(None);
+        let owner = RepoIdentity::generate(None);
+        let mut envelope =
+            AliasEnvelope::create(&attacker, 1, "project", DEFAULT_NAMESPACE).unwrap();
+        envelope.record.target_address = owner.onion_like_address.clone();
+        envelope.record.signature = attacker
+            .sign_data(
+                format!(
+                    "{}:{}:{}",
+                    envelope.record.alias,
+                    envelope.record.namespace,
+                    envelope.record.target_address
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        envelope.signature = attacker.sign_data(envelope.payload().as_bytes()).unwrap();
+        assert!(!envelope.is_valid());
+    }
+
+    #[test]
+    fn object_namespace_authenticates_cross_identity_history_without_weakening_head() {
+        let (_, fork, base, child) = crate::provenance::tests::fork_fixture();
+        let hash = base.compute_hash();
+        let bytes = serde_json::to_vec(&base).unwrap();
+        assert!(validate_object_record(&hash, &bytes, GuardPolicy::DenyAll).is_ok());
+        assert!(validate_object_record(&"aa".repeat(32), &bytes, GuardPolicy::DenyAll).is_err());
+        let key = commit_record_key(&fork.onion_like_address, Some(&hash));
+        assert!(validate_commit_record(&key, &bytes, GuardPolicy::DenyAll).is_err());
+        let head = crate::trust::HeadRecord::create(&fork, child, 1).unwrap();
+        assert!(validate_commit_record(
+            &fork.onion_like_address,
+            &serde_json::to_vec(&head).unwrap(),
+            GuardPolicy::DenyAll
+        )
+        .is_ok());
+        assert!(
+            decode_head_record(&fork.onion_like_address, &bytes, GuardPolicy::DenyAll).is_err()
+        );
+        let mut bad = head;
+        bad.sequence += 1;
+        assert!(decode_head_record(
+            &fork.onion_like_address,
+            &serde_json::to_vec(&bad).unwrap(),
+            GuardPolicy::DenyAll
+        )
+        .is_err());
+    }
+
+    #[test]
     fn head_announcement_roundtrip_and_forgery() {
         let id = RepoIdentity::generate(None);
+        assert!(HeadAnnouncement::new(&id, "not a hash").is_err());
         let ann = HeadAnnouncement::new(&id, "ab".repeat(32).as_str()).unwrap();
         assert!(ann.is_valid());
 

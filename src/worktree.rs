@@ -247,9 +247,46 @@ pub fn write_file(root: &Dir, path: &Path, source: impl Read) -> anyhow::Result<
     stage_file(root, path, source)?.publish()
 }
 
+pub fn lock_repository(root: &Dir) -> anyhow::Result<std::fs::File> {
+    let dir = subdirectory(root, Path::new(".p2pgit"), true)?.context("Metadados ausentes")?;
+    existing_file(&dir, std::ffi::OsStr::new("operation.lock"))?;
+    let file = dir
+        .open_with(
+            "operation.lock",
+            OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .follow(FollowSymlinks::No),
+        )?
+        .into_std();
+    fs2::FileExt::try_lock_exclusive(&file)
+        .context("Outra operação está alterando este repositório")?;
+    Ok(file)
+}
+
+pub fn remove_file(root: &Dir, path: &Path) -> anyhow::Result<()> {
+    let (parent, name) = file_location(path)?;
+    let dir =
+        subdirectory(root, parent, false)?.context("Diretório de arquivo removido ausente")?;
+    existing_file(&dir, name)?.context("Arquivo removido ausente")?;
+    dir.remove_file(name)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repository_operations_are_exclusive_until_the_guard_is_dropped() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = open_root(temporary.path()).unwrap();
+        let guard = lock_repository(&root).unwrap();
+        assert!(lock_repository(&root).is_err());
+        drop(guard);
+        assert!(lock_repository(&root).is_ok());
+    }
 
     #[test]
     fn rejects_nonportable_and_metadata_paths() {

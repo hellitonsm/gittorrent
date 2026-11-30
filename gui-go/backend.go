@@ -141,3 +141,34 @@ func (r repository) state() string {
 	}
 	return "Local"
 }
+
+// Mnemonics travel only over private pipes. Callers must never append these
+// responses or input payloads to the activity log or application preferences.
+func (b backend) words(ctx context.Context, input []byte, command string) ([]byte, error) {
+	output, err := b.run(ctx, "", input, "profile", command)
+	if err != nil {
+		return nil, err
+	}
+	var response struct {
+		Mnemonic string `json:"mnemonic"`
+	}
+	if err := json.Unmarshal([]byte(output), &response); err != nil {
+		return nil, fmt.Errorf("resposta de recuperação inválida")
+	}
+	if len(strings.Fields(response.Mnemonic)) != 24 {
+		return nil, fmt.Errorf("esperadas 24 palavras de recuperação")
+	}
+	return []byte(response.Mnemonic), nil
+}
+
+func recoveryPayload(words, password []byte, encrypt bool) ([]byte, error) {
+	var protection *string
+	if encrypt {
+		value := string(password)
+		protection = &value
+	}
+	return json.Marshal(struct {
+		Mnemonic string  `json:"mnemonic"`
+		Password *string `json:"password"`
+	}{string(words), protection})
+}

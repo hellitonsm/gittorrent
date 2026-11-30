@@ -17,6 +17,7 @@ const SKIP_DIRS: [&str; 4] = [".p2pgit", ".git", "target", "node_modules"];
 
 /// Entrada do arquivo `.binary`.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct BinaryManifestEntry {
     pub file_path: String,
     pub md5_hash: String,
@@ -29,6 +30,7 @@ pub struct BinaryManifestEntry {
 
 /// Repositórios essenciais linkados (Submódulos P2P).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct LinkedRepository {
     pub name: String,
     pub target_address_or_alias: String, // Endereço .p2pgit ou alias
@@ -37,6 +39,7 @@ pub struct LinkedRepository {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Commit {
     pub parent_hash: Option<String>,
     pub author_pubkey: String,
@@ -50,9 +53,15 @@ pub struct Commit {
     /// Repositórios essenciais vinculados.
     pub linked_repos: Vec<LinkedRepository>,
     pub signature: String,
+    /// Present only in protocol v2; omitted fields preserve legacy hashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::provenance::RepositoryOrigin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merge_parents: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct PullRequest {
     pub pr_id: String,
     pub target_repo_address: String,
@@ -64,10 +73,16 @@ pub struct PullRequest {
     #[serde(default)]
     pub base_commit_hash: Option<String>,
     pub proposed_commit: Commit,
+    #[serde(default)]
+    pub protocol_version: u8,
+    /// Complete signed graph, excluding proposed_commit itself.
+    #[serde(default)]
+    pub ancestry: Vec<Commit>,
     /// Ed25519 do autor do fork sobre o payload canônico do PR.
     pub signature: String,
 }
 
+#[allow(dead_code)]
 fn is_hex64(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -79,77 +94,104 @@ pub(crate) fn is_pr_id(value: &str) -> bool {
 }
 
 impl PullRequest {
-    /// Payload canônico que é assinado pela chave privada do fork.
-    fn payload(&self) -> String {
-        format!(
-            "{}|{}|{}|{}|{}|{}",
-            self.pr_id,
-            self.target_repo_address,
-            self.fork_author_pubkey,
-            self.fork_head_hash,
-            self.base_commit_hash.as_deref().unwrap_or(""),
-            self.proposed_commit.compute_hash()
-        )
+    fn payload(&self) -> Vec<u8> {
+        let mut canonical = self.clone();
+        canonical.signature.clear();
+        canonical.ancestry.sort_by_cached_key(Commit::compute_hash);
+        let mut payload = b"p2pgit pull request v2\0".to_vec();
+        payload.extend(serde_json::to_vec(&canonical).expect("serializable PR"));
+        payload
     }
 
-    /// Cria e assina um PR com a chave privada do fork.
     pub fn create(
         identity: &RepoIdentity,
         target_address: String,
         proposed_commit: Commit,
         fork_head_hash: String,
         base_commit_hash: Option<String>,
+        ancestry: Vec<Commit>,
     ) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            fork_head_hash == proposed_commit.compute_hash(),
-            "fork_head_hash ({}) não corresponde ao hash do commit proposto ({})",
-            fork_head_hash,
-            proposed_commit.compute_hash()
-        );
-        let pr_id: String = fork_head_hash.chars().take(16).collect();
         let mut pr = Self {
-            pr_id,
+            pr_id: fork_head_hash.clone(),
             target_repo_address: target_address,
             fork_author_pubkey: identity.public_key_hex.clone(),
             fork_head_hash,
             base_commit_hash,
             proposed_commit,
+            protocol_version: 2,
+            ancestry,
             signature: String::new(),
         };
-        pr.signature = identity.sign_data(pr.payload().as_bytes())?;
+        pr.signature = identity.sign_data(&pr.payload())?;
+        pr.validate()?;
         Ok(pr)
     }
 
-    /// Verifica a integridade do PR: assinatura do fork E autor do commit
-    /// proposta idêntico ao autor do PR (impede reencaminhamento de commit
-    /// de terceiros como se fosse trabalho do fork).
-    pub fn is_valid(&self) -> bool {
-        self.fork_author_pubkey == self.proposed_commit.author_pubkey
-            && self.proposed_commit.is_signature_valid()
-            && self.pr_id == self.fork_head_hash.chars().take(16).collect::<String>()
-            && is_hex64(&self.fork_head_hash)
-            && self.fork_head_hash == self.proposed_commit.compute_hash()
-            && self.base_commit_hash.as_ref().is_none_or(|h| is_hex64(h))
-            && self
-                .proposed_commit
-                .files
-                .keys()
-                .all(|p| crate::safe_path::validate_relative_path(p).is_ok())
-            && self
-                .proposed_commit
-                .external_binaries
-                .iter()
-                .all(|b| crate::safe_path::validate_relative_path(&b.file_path).is_ok())
-            && self
-                .proposed_commit
-                .linked_repos
-                .iter()
-                .all(|d| crate::safe_path::validate_relative_path(&d.mount_path).is_ok())
-            && RepoIdentity::verify_signature(
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.protocol_version == 2,
+            "PR legado sem prova de origem: gere novamente com create-pr"
+        );
+        anyhow::ensure!(
+            self.ancestry.len() < crate::provenance::MAX_OBJECTS,
+            "Prova de PR excede limite de objetos"
+        );
+        anyhow::ensure!(
+            serde_json::to_vec(self)?.len() <= crate::provenance::MAX_PROOF_BYTES,
+            "PR excede 8 MiB"
+        );
+        let target = crate::provenance::address_key(&self.target_repo_address)?;
+        anyhow::ensure!(
+            target != self.fork_author_pubkey,
+            "PR deve vir de uma identidade de fork distinta"
+        );
+        anyhow::ensure!(
+            self.proposed_commit.origin.is_some(),
+            "PR sem declaração assinada de origem"
+        );
+        anyhow::ensure!(
+            self.fork_author_pubkey == self.proposed_commit.author_pubkey,
+            "Autor do PR diverge do autor do commit"
+        );
+        anyhow::ensure!(
+            self.fork_head_hash == self.proposed_commit.compute_hash()
+                && self.pr_id == self.fork_head_hash,
+            "HEAD ou identificador do PR diverge do commit proposto"
+        );
+        anyhow::ensure!(
+            RepoIdentity::verify_signature(
                 &self.fork_author_pubkey,
-                self.payload().as_bytes(),
-                &self.signature,
-            )
+                &self.payload(),
+                &self.signature
+            ),
+            "Assinatura do PR inválida"
+        );
+        let graph = crate::provenance::validate_graph(&self.proposed_commit, &self.ancestry)?;
+        let base = self
+            .base_commit_hash
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("PR sem base comprovada"))?;
+        let base_commit = graph
+            .get(base)
+            .ok_or_else(|| anyhow::anyhow!("Base não é ancestral do commit proposto"))?;
+        anyhow::ensure!(
+            base_commit.author_pubkey == target,
+            "Base não pertence à identidade de destino"
+        );
+        // The target base must occur on the first-parent lineage of the fork.
+        let mut current = &self.proposed_commit;
+        while current.compute_hash() != *base {
+            let parent = current
+                .parent_hash
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Base fora da linhagem do fork"))?;
+            current = graph[parent];
+        }
+        Ok(())
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.validate().is_ok()
     }
 }
 
@@ -220,6 +262,8 @@ impl Commit {
             external_binaries,
             linked_repos,
             signature: String::new(),
+            origin: None,
+            merge_parents: Vec::new(),
         };
 
         // Valida timestamp: não pode ser muito no futuro (skew de 5 min).
@@ -250,10 +294,64 @@ impl Commit {
         hex::encode(Sha256::digest(&json))
     }
 
-    /// Verifica a integridade criptográfica do commit.
-    pub fn is_signature_valid(&self) -> bool {
+    pub fn parents(&self) -> impl Iterator<Item = &String> {
+        self.parent_hash.iter().chain(self.merge_parents.iter())
+    }
+
+    fn signing_payload(&self) -> Vec<u8> {
         let hash = self.compute_hash();
-        RepoIdentity::verify_signature(&self.author_pubkey, hash.as_bytes(), &self.signature)
+        if self.origin.is_none() {
+            return hash.into_bytes();
+        }
+        let mut payload = b"p2pgit commit v2\0".to_vec();
+        payload.extend(hash.as_bytes());
+        payload
+    }
+
+    pub fn set_provenance(
+        &mut self,
+        id: &RepoIdentity,
+        origin: crate::provenance::RepositoryOrigin,
+        merge_parents: Vec<String>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            origin.is_valid()
+                && origin.author_pubkey == self.author_pubkey
+                && self.author_pubkey == id.public_key_hex,
+            "Origem incompatível com o signatário"
+        );
+        self.origin = Some(origin);
+        self.merge_parents = merge_parents;
+        self.signature = id.sign_data(&self.signing_payload())?;
+        anyhow::ensure!(self.is_signature_valid(), "Commit v2 inválido");
+        Ok(())
+    }
+
+    /// A valid signature does not on its own establish complete ancestry.
+    pub fn is_signature_valid(&self) -> bool {
+        if self
+            .parents()
+            .any(|hash| !crate::provenance::valid_hash(hash))
+            || self.merge_parents.len() > 1
+            || (!self.merge_parents.is_empty()
+                && (self.parent_hash.is_none() || self.origin.is_none()))
+            || self
+                .merge_parents
+                .iter()
+                .any(|p| Some(p) == self.parent_hash.as_ref())
+        {
+            return false;
+        }
+        if let Some(origin) = &self.origin {
+            if !origin.is_valid() || origin.author_pubkey != self.author_pubkey {
+                return false;
+            }
+        }
+        RepoIdentity::verify_signature(
+            &self.author_pubkey,
+            &self.signing_payload(),
+            &self.signature,
+        )
     }
 }
 
@@ -540,10 +638,21 @@ mod tests {
 
     #[test]
     fn pr_signature_roundtrip_and_forgery() {
+        let owner = RepoIdentity::generate(None);
         let fork = RepoIdentity::generate(None);
-        let commit = Commit::create_signed(
-            &fork,
+        let base = Commit::create_signed(
+            &owner,
             None,
+            "base".into(),
+            base_files(),
+            vec![],
+            vec![],
+            false,
+        )
+        .unwrap();
+        let mut commit = Commit::create_signed(
+            &fork,
+            Some(base.compute_hash()),
             "patch".into(),
             base_files(),
             vec![],
@@ -551,14 +660,23 @@ mod tests {
             false,
         )
         .unwrap();
+        let origin = crate::provenance::RepositoryOrigin::create(
+            &fork,
+            Some(crate::provenance::ForkSource {
+                address: owner.onion_like_address.clone(),
+                commit_hash: base.compute_hash(),
+            }),
+        )
+        .unwrap();
+        commit.set_provenance(&fork, origin, vec![]).unwrap();
         let head = commit.compute_hash();
-
         let pr = PullRequest::create(
             &fork,
-            "g7x9k2m.p2pgit".into(),
+            owner.onion_like_address.clone(),
             commit.clone(),
             head.clone(),
-            None,
+            Some(base.compute_hash()),
+            vec![base],
         )
         .unwrap();
         assert!(pr.is_valid());
@@ -591,6 +709,40 @@ mod tests {
             ..pr.clone()
         };
         assert!(!smuggle.is_valid());
+    }
+
+    #[test]
+    fn pr_rejects_signed_lies_about_head_base_and_proof() {
+        let (owner, fork, base, child) = crate::provenance::tests::fork_fixture();
+        let pr = PullRequest::create(
+            &fork,
+            owner.onion_like_address.clone(),
+            child.clone(),
+            child.compute_hash(),
+            Some(base.compute_hash()),
+            vec![base],
+        )
+        .unwrap();
+        let reject = |mut modified: PullRequest| {
+            modified.signature = fork.sign_data(&modified.payload()).unwrap();
+            assert!(!modified.is_valid());
+        };
+        let mut bad = pr.clone();
+        bad.fork_head_hash = "aa".repeat(32);
+        bad.pr_id = "aa".repeat(32);
+        reject(bad);
+        let mut bad = pr.clone();
+        bad.base_commit_hash = Some(child.compute_hash());
+        reject(bad);
+        let mut bad = pr.clone();
+        bad.ancestry.clear();
+        reject(bad);
+        let mut bad = pr.clone();
+        bad.proposed_commit.signature = "00".repeat(64);
+        reject(bad);
+        let mut bad = pr;
+        bad.protocol_version = 0;
+        reject(bad);
     }
 
     #[test]

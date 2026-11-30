@@ -16,10 +16,11 @@ cargo test --features network
 | Área | Implementado |
 |---|---|
 | Identidade e commits locais | Identidade Ed25519 e endereço `.p2pgit` derivado da chave; commits assinados, conteúdo de texto limitado a 512 KB, histórico local (`log`, `show`, `checkout`) e verificações de segurança. |
+| Criação e origem de forks | Declaração de criação assinada, identidade distinta, base autenticada e commit inicial de fork; validação da cadeia completa. |
 | Rede P2P (`network`) | Kademlia para publicar/buscar commits e aliases, histórico por hash, descoberta Identify e anúncios/gossip de PRs. O swarm tem event-loop em background. |
 | Binários | Manifesto `.binary`, verificação MD5/SHA-256 e download via `aria2c` quando disponível. Não há cliente BitTorrent embutido nem criação de torrents. |
 | Dependências | Manifesto `.p2pdeps`, dependências fixadas, montagem recursiva com limite de profundidade e detecção de ciclos. |
-| Pull requests | PRs assinados, publicação/descoberta pela DHT e gossip; verificação, recusa de conflitos de arquivo e merge 3-way limitado. |
+| Pull requests | PRs v2 com prova assinada de ancestralidade; aprovação exige a base no destino e persiste a cadeia e os dois pais. Dados ausentes e conflitos bloqueiam o merge. |
 | Nomes centrais | `registry serve`, `server setup/status`, `server recovery-key`, `server set-recovery-key`, `server recover`, `server transfer` e `registry resolve`; registro v2 com recuperação/transferência assinadas e TLS Rustls nativo. |
 | Traversal NAT (`network`) | AutoNAT, cliente Circuit Relay v2 e DCUtR; relays de confiança informados pelo operador via `--relay`. |
 | Serviços nativos | `service configure/run/unit`, `scripts/p2pgit-service.sh` para systemd/launchd e `scripts/p2pgit-service.ps1` com Windows Service Control Manager; config privada com TLS por caminho e relays persistidos. |
@@ -27,10 +28,16 @@ cargo test --features network
 O nome `.p2pgit` é apenas um identificador inspirado no formato Tor: não é um
 endereço `.onion`, e o programa não se conecta à rede Tor.
 
+Assinaturas comprovam integridade e controle da chave correspondente; a
+verificação de origem exige também uma identidade esperada e uma cadeia válida.
+A [auditoria de proveniência](AUDITORIA-PROVENIENCIA.md) descreve o que foi
+testado e as correções aplicadas. A [especificação v2](PROTOCOLO.md) documenta
+formatos, migração, verificação de proprietário e limites de confiança.
+
 ## Comandos do MVP
 
-- **Repositório local:** `init`, `commit`, `log`, `show`, `checkout`, `status`
-  e `verify`.
+- **Repositório local e desktop:** `gui`, `profile`, `new`, `fork`, `init`,
+  `commit`, `log`, `show`, `checkout`, `status`, `verify` e `export`.
 - **Rede e aliases:** `daemon`, `register-alias` e `clone`; a DHT só é incluída
   com `--features network`.
 - **Nomes centrais:** `registry serve`, `registry resolve`, `server setup`,
@@ -242,6 +249,11 @@ reais; trate esse caminho como best-effort e verifique em sua própria topologia
 
 ## Limitações e trabalho futuro
 
+- Proveniência v2: criação/fork assinados, PRs com prova, dois pais e objetos
+  imutáveis implementados. Ainda não há certificado público de identidade pessoal
+  comum, relógio confiável, consenso global de HEAD ou exclusividade de aliases
+  livres. O índice compartilhado de PRs não é transacional. Detalhes:
+  [protocolo](PROTOCOLO.md) e [auditoria](AUDITORIA-PROVENIENCIA.md).
 - O registry central ainda é um único serviço e um único arquivo de dados:
   não há replicação, failover ou coordenação entre hosts. Recuperação e
   transferência dependem do registry disponível e do backup de chaves. O lock
@@ -265,6 +277,7 @@ reais; trate esse caminho como best-effort e verifique em sua própria topologia
 
 - CLI e exemplos completos: `README.md`.
 - Identidades/assinaturas: `src/identity.rs`, `src/repo.rs`.
+- Origem, grafo e confiança: `src/provenance.rs`, `src/trust.rs`, [protocolo](PROTOCOLO.md).
 - Protocolo de nomes e persistência: `src/naming.rs`.
 - Validação de registros e aliases: `src/network.rs`.
 - Nó Kademlia, anúncios e integração de rede: `src/p2p.rs`.

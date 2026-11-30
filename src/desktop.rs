@@ -1,7 +1,6 @@
 use crate::{
-    client_download_guard_at, commit_record_path, profile::RepositoryKey, save_commit, worktree,
-    write_commit_files, Commit, GuardPolicy, RepoIdentity, BINARIES_FILE, DEPS_FILE, HEAD_FILE,
-    IDENTITY_FILE,
+    client_download_guard_at, profile::RepositoryKey, save_commit, worktree, write_commit_files,
+    Commit, GuardPolicy, RepoIdentity, BINARIES_FILE, DEPS_FILE, IDENTITY_FILE,
 };
 use anyhow::{ensure, Context};
 use std::{fs, path::Path, process::Command};
@@ -41,53 +40,33 @@ pub async fn fork_base(source: &str, out: &Path) -> anyhow::Result<ForkBase> {
         "Escolha um nome de pasta que ainda não exista."
     );
     let path = Path::new(source);
-    let mut ancestors = Vec::new();
+    let ancestors;
     let mut upstream = None;
     let head: Commit = if path.is_dir() {
-        let hash = fs::read_to_string(path.join(HEAD_FILE))
-            .context("A origem precisa ter pelo menos um commit.")?;
-        let hash = hash.trim();
-        ensure!(
-            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-            "HEAD de origem inválido"
-        );
-        let commit: Commit =
-            serde_json::from_slice(&fs::read(path.join(commit_record_path(hash)))?)?;
-        ensure!(
-            commit.compute_hash() == hash,
-            "Commit de origem diverge do HEAD"
-        );
         let root = worktree::open_existing_root(path)?.context("Origem ausente")?;
+        let commit = crate::provenance::local_head(&root)?
+            .context("A origem precisa ter pelo menos um commit")?;
         if let Some(file) = worktree::read_existing_file(&root, Path::new(IDENTITY_FILE))? {
             let identity: RepoIdentity = serde_json::from_reader(file)?;
             RepoIdentity::verify_address(&identity.onion_like_address)?;
             upstream = Some(identity.onion_like_address.clone());
         }
-        let mut parent = commit.parent_hash.clone();
-        let mut visited = std::collections::HashSet::new();
-        while let Some(hash) = parent {
+        ancestors = crate::provenance::load_graph(&root, &commit)?;
+        if let Some(address) = &upstream {
+            ensure!(crate::provenance::address_key(address)? == commit.author_pubkey,
+                "Identidade da origem não corresponde ao autor do HEAD; faça um commit próprio antes de criar outro fork");
+        }
+        if let Some(origin) = crate::provenance::load_origin(&root)? {
             ensure!(
-                hash.len() == 64
-                    && hash.bytes().all(|b| b.is_ascii_hexdigit())
-                    && visited.insert(hash.clone()),
-                "Histórico de origem inválido"
+                commit.origin.as_ref() == Some(&origin),
+                "Declaração de origem diverge do HEAD"
             );
-            let Some(file) = worktree::read_existing_file(&root, &commit_record_path(&hash))?
-            else {
-                break;
-            };
-            let ancestor: Commit = serde_json::from_reader(file)?;
-            ensure!(
-                ancestor.compute_hash() == hash,
-                "Hash de ancestral inválido"
-            );
-            client_download_guard_at(&ancestor, GuardPolicy::DenyAll, out)?;
-            parent = ancestor.parent_hash.clone();
-            ancestors.push(ancestor);
         }
         commit
     } else if path.is_file() {
-        serde_json::from_slice(&fs::read(path)?)?
+        let bundle = crate::provenance::read_bundle(path)?;
+        ancestors = bundle.ancestry;
+        bundle.head
     } else {
         #[cfg(feature = "network")]
         {
@@ -119,7 +98,30 @@ pub async fn fork_base(source: &str, out: &Path) -> anyhow::Result<ForkBase> {
 }
 
 pub fn create_repository(out: &Path, base: Option<ForkBase>) -> anyhow::Result<()> {
-    let key = RepositoryKey::new()?;
+    let (key, signer) = RepositoryKey::new_with_signer()?;
+    let source = base.as_ref().map(|base| crate::provenance::ForkSource {
+        address: base.address.clone(),
+        commit_hash: base.head.compute_hash(),
+    });
+    let origin = crate::provenance::RepositoryOrigin::create(&signer, source)?;
+    let initial = if let Some(base) = &base {
+        let mut commit = Commit::create_signed(
+            &signer,
+            Some(base.head.compute_hash()),
+            format!("Fork de {}", base.address),
+            base.head.files.clone(),
+            base.head.external_binaries.clone(),
+            base.head.linked_repos.clone(),
+            false,
+        )?;
+        commit.set_provenance(&signer, origin.clone(), vec![])?;
+        let mut ancestry = base.ancestors.clone();
+        ancestry.push(base.head.clone());
+        crate::provenance::validate_graph(&commit, &ancestry)?;
+        Some(commit)
+    } else {
+        None
+    };
     // Exclusive creation prevents a fork from overwriting a user's files.
     fs::create_dir(out).with_context(|| {
         format!(
@@ -134,7 +136,8 @@ pub fn create_repository(out: &Path, base: Option<ForkBase>) -> anyhow::Result<(
         for ancestor in base.ancestors {
             crate::write_commit_record(&root, &ancestor, &ancestor.compute_hash())?;
         }
-        save_commit(&root, &base.head)?;
+        crate::write_commit_record(&root, &base.head, &base.head.compute_hash())?;
+        save_commit(&root, initial.as_ref().unwrap())?;
         worktree::write_file(
             &root,
             Path::new(".p2pgit/upstream"),
@@ -152,6 +155,11 @@ pub fn create_repository(out: &Path, base: Option<ForkBase>) -> anyhow::Result<(
         &root,
         Path::new(DEPS_FILE),
         serde_json::to_vec_pretty(&deps)?.as_slice(),
+    )?;
+    worktree::write_file(
+        &root,
+        Path::new(crate::provenance::ORIGIN_FILE),
+        serde_json::to_vec(&origin)?.as_slice(),
     )?;
     worktree::write_file(
         &root,

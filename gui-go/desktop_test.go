@@ -103,7 +103,15 @@ func TestGoClientUsesEncryptedRustProfile(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	ctx := context.Background()
 	password := []byte("senha de teste")
-	if _, err := b.run(ctx, "", password, "profile", "create", "--encrypt"); err != nil {
+	words, err := b.words(ctx, nil, "generate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := recoveryPayload(words, password, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.run(ctx, "", payload, "profile", "restore"); err != nil {
 		t.Fatal(err)
 	}
 	profile, err := b.profile(ctx)
@@ -138,7 +146,7 @@ func TestGoClientUsesEncryptedRustProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fork.Status.Head != original.Status.Head || fork.Status.Address == original.Status.Address || fork.Status.Upstream != original.Status.Address {
+	if fork.Status.Head == original.Status.Head || fork.Commit.Parent != original.Status.Head || fork.Status.Address == original.Status.Address || fork.Status.Upstream != original.Status.Address {
 		t.Fatalf("fork incorreto: %+v", fork.Status)
 	}
 	raw, err := os.ReadFile(profile.Path)
@@ -147,5 +155,94 @@ func TestGoClientUsesEncryptedRustProfile(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "\"seed\"") {
 		t.Fatal("perfil gravou seed em texto claro")
+	}
+}
+
+func TestOnboardingShowsWordsBeforeProtectionAndClearsOnClose(t *testing.T) {
+	a := test.NewApp()
+	defer a.Quit()
+	a.Settings().SetTheme(swarmTheme{})
+	window := a.NewWindow("Configuração inicial")
+	defer window.Close()
+	d := newDesktop(a, window, backend{})
+	defer d.cancel()
+	window.SetContent(d.build())
+	window.Resize(fyne.NewSize(1440, 900))
+	window.Show()
+	d.profile = profileStatus{Path: "~/.p2pgit/desktop/profile.json"}
+	d.identityDialog()
+	wizard := d.setup
+	if wizard == nil {
+		t.Fatal("primeiro acesso precisa abrir a introdução")
+	}
+	if len(wizard.words) != 0 {
+		t.Fatal("a introdução não deve persistir ou gerar a chave automaticamente")
+	}
+	// Public BIP-39 zero-entropy fixture, never a user's recovery phrase.
+	wizard.words = []byte(strings.Repeat("abandon ", 23) + "art")
+	wizard.showWords()
+	if len(wizard.wordLabels) != 24 {
+		t.Fatal("as 24 palavras precisam ficar visíveis")
+	}
+	labels := append([]*widget.Label(nil), wizard.wordLabels...)
+	retained := wizard.words
+	if out := os.Getenv("GITTORRENT_PREVIEW"); out != "" {
+		saveScreenshot(t, window, strings.TrimSuffix(out, ".png")+"-words.png")
+	}
+	wizard.protection()
+	if wizard.password.Disabled() {
+		t.Fatal("criptografia deve vir habilitada")
+	}
+	wizard.password.SetText("senha transitória")
+	if out := os.Getenv("GITTORRENT_PREVIEW"); out != "" {
+		saveScreenshot(t, window, strings.TrimSuffix(out, ".png")+"-protection.png")
+	}
+	wizard.popup.Hide()
+	if d.setup != nil || wizard.password.Text != "" {
+		t.Fatal("assistente não limpou a senha ao fechar")
+	}
+	for _, value := range retained {
+		if value != 0 {
+			t.Fatal("palavras mantidas em memória após fechar")
+		}
+	}
+	for _, label := range labels {
+		if label.Text != "" {
+			t.Fatal("palavras mantidas em widgets após fechar")
+		}
+	}
+	if strings.Contains(d.logText, "abandon") {
+		t.Fatal("palavras expostas no log")
+	}
+}
+
+func saveScreenshot(t *testing.T, window fyne.Window, path string) {
+	t.Helper()
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if err := png.Encode(file, window.Canvas().Capture()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRecoveryPayloadKeepsPasswordIndependentFromMnemonic(t *testing.T) {
+	words := []byte(strings.Repeat("abandon ", 23) + "art")
+	encrypted, err := recoveryPayload(words, []byte("senha local"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := recoveryPayload(words, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var first, second map[string]interface{}
+	if json.Unmarshal(encrypted, &first) != nil || json.Unmarshal(plain, &second) != nil {
+		t.Fatal("JSON inválido")
+	}
+	if first["mnemonic"] != second["mnemonic"] || second["password"] != nil {
+		t.Fatal("senha alterou as palavras")
 	}
 }

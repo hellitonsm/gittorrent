@@ -2,15 +2,18 @@ mod config;
 mod desktop;
 mod fsutil;
 mod identity;
+mod mnemonic;
 mod naming;
 mod network;
 #[cfg(feature = "network")]
 mod p2p;
 mod profile;
+mod provenance;
 mod repo;
 mod safe_path;
 mod sanitizer;
 mod service;
+mod trust;
 mod worktree;
 
 use anyhow::Context;
@@ -24,7 +27,7 @@ use network::{
 use repo::{BinaryManifestEntry, Commit, LinkedRepository, PullRequest};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{IsTerminal, Seek, Write};
+use std::io::{IsTerminal, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 // `warn` só é usado nos caminhos com feature 'network'.
 #[cfg_attr(not(feature = "network"), allow(unused_imports))]
@@ -192,7 +195,20 @@ enum Commands {
         json: bool,
     },
     /// Valida um endereço .p2pgit ou um arquivo de commit
-    Verify { target: String },
+    Verify {
+        target: String,
+        /// Endereço do proprietário esperado, comparado à chave do signatário.
+        #[arg(long)]
+        owner: Option<String>,
+        /// Exige a cadeia completa em uma pasta, bundle ou objeto local.
+        #[arg(long)]
+        chain: bool,
+    },
+    /// Exporta o HEAD e todos os ancestrais assinados para um arquivo portátil.
+    Export {
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Valida o MD5 de um arquivo baixado do manifesto '.binary'
     CheckBinary { file: String, expected_md5: String },
     /// Adiciona um arquivo binário ao manifesto '.binary' (MD5/SHA-256 + infohash opcional)
@@ -249,6 +265,24 @@ enum ProfileCommands {
     },
     Status,
     Unlock,
+    /// Gera 24 palavras sem persistir uma chave (JSON privado na saída padrão).
+    Generate,
+    /// Restaura a chave a partir de JSON com mnemonic e password pela entrada padrão.
+    Restore,
+    /// Mostra as palavras da chave existente (senha pela entrada padrão).
+    Mnemonic,
+    /// Exporta uma cópia do perfil, preservando sua criptografia.
+    Export {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Valida e normaliza as 24 palavras recebidas pela entrada padrão.
+    CheckWords,
+    /// Salva as palavras recebidas pela entrada padrão em um arquivo privado.
+    SaveWords {
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -597,6 +631,9 @@ async fn setup_server(
         fsutil::restrict_owner_readwrite(&identity_path)?;
         identity
     };
+    let root = worktree::open_root(Path::new("."))?;
+    let previous = provenance::local_head(&root)?;
+    provenance::ensure_origin(&root, &identity, previous.as_ref())?;
     let recovery_identity = read_recovery_identity(&recovery_key_path)?;
     if !Path::new(BINARIES_FILE).exists() {
         fs::write(
@@ -709,6 +746,9 @@ fn persist_server_update(
     registry_key: String,
 ) -> anyhow::Result<()> {
     fs::create_dir_all(".p2pgit")?;
+    let root = worktree::open_root(Path::new("."))?;
+    let _operation_lock = worktree::lock_repository(&root)?;
+    provenance::transition_identity(&root, identity)?;
     fsutil::atomic_write(
         &server_identity_path(),
         &serde_json::to_vec_pretty(identity)?,
@@ -804,29 +844,43 @@ fn write_commit_record(root: &Dir, commit: &Commit, hash: &str) -> anyhow::Resul
 /// Localiza um commit pelo prefixo do hash (mínimo 4 caracteres).
 fn find_commit_file(prefix: &str) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(
-        prefix.len() >= 4,
-        "Prefixo de hash muito curto (mínimo 4 caracteres)."
+        prefix.len() >= 4
+            && prefix.len() <= 64
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "Prefixo de hash inválido (4 a 64 caracteres hexadecimais minúsculos)"
     );
-    if let Ok(entries) = fs::read_dir(".p2pgit") {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if let Some(mid) = name
-                .strip_prefix("commit_")
-                .and_then(|s| s.strip_suffix(".json"))
-            {
-                if mid.starts_with(prefix) {
-                    return Ok(entry.path());
-                }
+    let mut matches = Vec::new();
+    for entry in fs::read_dir(".p2pgit")? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(hash) = name
+            .strip_prefix("commit_")
+            .and_then(|n| n.strip_suffix(".json"))
+        {
+            if provenance::valid_hash(hash) && hash.starts_with(prefix) {
+                matches.push(hash.to_string());
             }
         }
     }
-    anyhow::bail!("Nenhum commit encontrado com o prefixo '{}'.", prefix)
+    anyhow::ensure!(
+        matches.len() == 1,
+        "Hash ausente ou prefixo ambíguo: {prefix}"
+    );
+    Ok(commit_record_path(&matches[0]))
 }
 
 fn load_commit(prefix: &str) -> anyhow::Result<Commit> {
     let path = find_commit_file(prefix)?;
-    serde_json::from_str(&fs::read_to_string(&path)?)
-        .map_err(|e| anyhow::anyhow!("Commit inválido em {}: {}", path.display(), e))
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let hash = name
+        .strip_prefix("commit_")
+        .unwrap()
+        .strip_suffix(".json")
+        .unwrap();
+    let root = worktree::open_root(Path::new("."))?;
+    provenance::load_object(&root, hash)
 }
 
 /// Escreve os arquivos do commit no diretório de saída do clone.
@@ -841,6 +895,7 @@ fn write_clone(root: &Dir, out_path: &Path, commit: &Commit) -> anyhow::Result<(
     Ok(())
 }
 
+#[allow(dead_code)]
 fn is_ancestor(ancestor_hash: &str, head_hash: &str) -> bool {
     let mut current = head_hash.to_string();
     let mut visited = HashSet::new();
@@ -866,23 +921,19 @@ fn is_ancestor(ancestor_hash: &str, head_hash: &str) -> bool {
 /// para trás) que NÃO foi assinado por esta identidade — ou seja, o commit do
 /// repositório original de onde o fork partiu. `None` se a cadeia inteira é do
 /// fork (repo nasceu aqui).
-fn fork_point(head_hash: &str, my_pubkey: &str) -> Option<String> {
-    let mut current = head_hash.to_string();
-    let mut visited = HashSet::new();
-    while !visited.contains(&current) {
-        visited.insert(current.clone());
-        let Ok(commit) = load_commit(&current) else {
-            return None; // histórico incompleto: não dá para afirmar
-        };
-        if !commit.author_pubkey.eq_ignore_ascii_case(my_pubkey) {
-            return Some(current); // primeiro commit que não é nosso = fork point
+fn fork_point(head: &Commit, ancestry: &[Commit], target_pubkey: &str) -> anyhow::Result<String> {
+    let graph = provenance::validate_graph(head, ancestry)?;
+    let mut current = head;
+    loop {
+        if current.author_pubkey == target_pubkey {
+            return Ok(current.compute_hash());
         }
-        match commit.parent_hash {
-            Some(parent) => current = parent,
-            None => return None,
-        }
+        let parent = current
+            .parent_hash
+            .as_ref()
+            .context("Destino não é ancestral deste fork")?;
+        current = graph[parent];
     }
-    None
 }
 
 /// Caminhos cujo conteúdo difere entre dois commits (ausência conta como
@@ -948,6 +999,7 @@ fn merge_trees(base: &Commit, ours: &Commit, theirs: &Commit) -> BTreeMap<String
 }
 
 /// Merge 3-way para listas auxiliares (`.binary`, `.p2pdeps`) como um único valor.
+#[allow(dead_code)]
 fn merge_auxiliary<T: Clone + PartialEq>(
     name: &str,
     base: &[T],
@@ -1068,6 +1120,7 @@ fn apply_files_transactionally(
 }
 
 /// Grava manifestos `.binary`/`.p2pdeps` com rollback em caso de falha.
+#[allow(dead_code)]
 fn apply_manifest_transactionally(root: &Path, manifests: &[(&str, String)]) -> anyhow::Result<()> {
     let root = root.canonicalize()?;
     let mut applied: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
@@ -1092,6 +1145,23 @@ fn apply_manifest_transactionally(root: &Path, manifests: &[(&str, String)]) -> 
         return Err(error);
     }
     Ok(())
+}
+
+fn merge_manifest<T: PartialEq + Clone>(
+    base: &T,
+    ours: &T,
+    theirs: &T,
+    name: &str,
+) -> anyhow::Result<T> {
+    anyhow::ensure!(
+        ours == base || theirs == base || ours == theirs,
+        "Conflito no manifesto {name}; resolva antes de aprovar"
+    );
+    Ok(if theirs != base {
+        theirs.clone()
+    } else {
+        ours.clone()
+    })
 }
 
 fn write_commit_files(root: &Dir, commit: &Commit) -> anyhow::Result<()> {
@@ -1376,6 +1446,12 @@ async fn main() -> anyhow::Result<()> {
         Commands::Profile { command } => match command {
             ProfileCommands::Create { encrypt } => profile::create(encrypt)?,
             ProfileCommands::Status => profile::status()?,
+            ProfileCommands::Generate => profile::generate_words()?,
+            ProfileCommands::Restore => profile::restore()?,
+            ProfileCommands::Mnemonic => profile::show_words()?,
+            ProfileCommands::CheckWords => profile::check_words()?,
+            ProfileCommands::Export { out } => profile::export(&out)?,
+            ProfileCommands::SaveWords { out } => profile::save_words(&out)?,
             ProfileCommands::Unlock => {
                 profile::unlock()?;
             }
@@ -1696,14 +1772,29 @@ async fn main() -> anyhow::Result<()> {
                 anyhow::bail!("Já existe um repositório deste diretório.");
             }
 
+            let root = worktree::open_root(Path::new("."))?;
+            let _operation_lock = worktree::lock_repository(&root)?;
+            anyhow::ensure!(
+                !Path::new(IDENTITY_FILE).exists(),
+                "Já existe uma identidade neste repositório"
+            );
+            let previous = provenance::local_head(&root)?;
             let id = RepoIdentity::generate(alias.clone());
+            provenance::ensure_origin(&root, &id, previous.as_ref())?;
+            fs::create_dir_all(".p2pgit")?;
             prepare_state_directory(Path::new(".p2pgit"))?;
             fsutil::atomic_write(Path::new(IDENTITY_FILE), &serde_json::to_vec_pretty(&id)?)?;
             fsutil::restrict_owner_readwrite(Path::new(IDENTITY_FILE))?;
 
             // Arquivos padrão `.binary` e `.p2pdeps`.
-            let default_binaries: Vec<BinaryManifestEntry> = vec![];
-            let default_deps: Vec<LinkedRepository> = vec![];
+            let default_binaries = previous
+                .as_ref()
+                .map(|c| c.external_binaries.clone())
+                .unwrap_or_default();
+            let default_deps = previous
+                .as_ref()
+                .map(|c| c.linked_repos.clone())
+                .unwrap_or_default();
             fs::write(
                 BINARIES_FILE,
                 serde_json::to_string_pretty(&default_binaries)?,
@@ -1770,6 +1861,14 @@ async fn main() -> anyhow::Result<()> {
         } => {
             let id = read_identity()?;
 
+            let root = worktree::open_root(Path::new("."))?;
+            let _operation_lock = worktree::lock_repository(&root)?;
+            let previous = provenance::local_head(&root)?;
+            let mut ancestry = match &previous {
+                Some(head) => provenance::load_graph(&root, head)?,
+                None => Vec::new(),
+            };
+            let origin = provenance::ensure_origin(&root, &id, previous.as_ref())?;
             // Varredura recursiva do diretório (respeita .p2pgitignore).
             let files =
                 tokio::task::spawn_blocking(|| repo::collect_files(Path::new("."))).await??;
@@ -1777,9 +1876,9 @@ async fn main() -> anyhow::Result<()> {
             let binaries: Vec<BinaryManifestEntry> = read_manifest(BINARIES_FILE)?;
             let linked_repos: Vec<LinkedRepository> = read_manifest(DEPS_FILE)?;
 
-            let commit = Commit::create_signed(
+            let mut commit = Commit::create_signed(
                 &id,
-                read_head(),
+                previous.as_ref().map(Commit::compute_hash),
                 message,
                 files,
                 binaries,
@@ -1787,8 +1886,12 @@ async fn main() -> anyhow::Result<()> {
                 force_text,
             )?;
 
+            commit.set_provenance(&id, origin, vec![])?;
+            if let Some(previous) = previous {
+                ancestry.push(previous);
+            }
+            provenance::validate_graph(&commit, &ancestry)?;
             worktree::validate_commit_paths(&commit)?;
-            let root = worktree::open_root(Path::new("."))?;
             let hash = save_commit(&root, &commit)?;
             info!("Commit criado e assinado! Hash: {}", hash);
             info!(
@@ -1798,36 +1901,27 @@ async fn main() -> anyhow::Result<()> {
         }
 
         Commands::Log => {
-            let mut current = require_head()?;
+            let root = worktree::open_root(Path::new("."))?;
+            let head = provenance::local_head(&root)?.context("Sem commits")?;
+            let ancestry = provenance::load_graph(&root, &head)?;
+            let graph = provenance::validate_graph(&head, &ancestry)?;
+            let mut pending = vec![head.compute_hash()];
             let mut visited = HashSet::new();
-            let mut index = 0u64;
-
-            while !visited.contains(&current) {
-                visited.insert(current.clone());
-                let commit = match load_commit(&current) {
-                    Ok(c) => c,
-                    Err(_) => {
-                        // Commits vindos de forks podem não existir localmente.
-                        info!(
-                            "{}  (commit ausente localmente — histórico incompleto)",
-                            &current[..12.min(current.len())]
-                        );
-                        break;
-                    }
-                };
-                info!(
-                    "{}  {}  {}",
-                    &current[..12.min(current.len())],
-                    commit.timestamp,
-                    commit.message
-                );
-                index += 1;
-                match commit.parent_hash {
-                    Some(parent) => current = parent,
-                    None => break,
+            while let Some(hash) = pending.pop() {
+                if !visited.insert(hash.clone()) {
+                    continue;
                 }
+                let commit = graph[&hash];
+                info!(
+                    "{}  {}  {}  autor={}",
+                    &hash[..12],
+                    commit.timestamp,
+                    commit.message,
+                    commit.author_pubkey
+                );
+                pending.extend(commit.parents().cloned());
             }
-            info!("({} commit(s) no histórico)", index);
+            info!("({} commit(s), cadeia completa validada)", visited.len());
         }
 
         Commands::Show { hash } => {
@@ -1854,6 +1948,9 @@ async fn main() -> anyhow::Result<()> {
             let policy = resolve_policy(cli.strict, cli.yes);
             let commit = load_commit(&hash)?;
 
+            let root = worktree::open_root(Path::new("."))?;
+            let _operation_lock = worktree::lock_repository(&root)?;
+            provenance::load_graph(&root, &commit)?;
             // Restaura apenas código assinado e inspecionado.
             client_download_guard(&commit, policy)?;
 
@@ -1993,10 +2090,14 @@ async fn main() -> anyhow::Result<()> {
 
             // 3. Fallback local: registro de aliases ou commits locais.
             let commit_path = resolve_target(&target)?;
-            let commit: Commit = serde_json::from_str(&fs::read_to_string(&commit_path)?)?;
-            client_download_guard_at(&commit, policy, out_path)?;
+            let bundle = provenance::read_bundle(&commit_path)?;
+            client_download_guard_at(&bundle.head, policy, out_path)?;
             let root = worktree::open_root(out_path)?;
-            write_clone(&root, out_path, &commit)?;
+            for ancestor in &bundle.ancestry {
+                write_commit_record(&root, ancestor, &ancestor.compute_hash())?;
+            }
+            write_clone(&root, out_path, &bundle.head)?;
+            save_commit(&root, &bundle.head)?;
         }
 
         Commands::CreatePr {
@@ -2007,39 +2108,56 @@ async fn main() -> anyhow::Result<()> {
         } => {
             let id = read_identity()?;
 
-            // O alvo precisa ser um endereço .p2pgit válido ou um alias
-            // registrado. (Alias também terminam em ".p2pgit" — por isso o
-            // registro local é consultado antes da validação de endereço.)
             let registry = AliasRegistry::load(Path::new(ALIASES_FILE))?;
-            let is_address = RepoIdentity::verify_address(&target_address).is_ok();
-            let is_alias = registry
-                .resolve(&target_address, DEFAULT_CLIENT_NAMESPACE)
-                .is_some();
-            if !is_address && !is_alias {
-                anyhow::bail!(
-                    "Alvo '{}' não é um endereço .p2pgit válido nem um alias registrado.",
-                    target_address
-                );
-            }
-
+            let target_address = if provenance::address_key(&target_address).is_ok() {
+                target_address
+            } else if let Some(record) = registry.resolve(&target_address, DEFAULT_CLIENT_NAMESPACE)
+            {
+                anyhow::ensure!(record.is_valid(), "Alias local inválido");
+                record.target_address.clone()
+            } else {
+                #[cfg(feature = "network")]
+                {
+                    let boot = if bootstrap.is_empty() {
+                        p2p::default_bootstrap()
+                    } else {
+                        bootstrap.clone()
+                    };
+                    p2p::resolve_target_address(&target_address, &boot, &relays).await?
+                }
+                #[cfg(not(feature = "network"))]
+                anyhow::bail!("Destino não é um endereço ou alias local válido");
+            };
             let head = require_head()?;
             let proposed = load_commit(&head)?;
             anyhow::ensure!(
-                proposed.author_pubkey == id.public_key_hex,
-                "Faça um commit no fork antes de criar o pull request."
+                proposed.author_pubkey == id.public_key_hex && proposed.origin.is_some(),
+                "Faça um commit no fork com o protocolo atual antes de criar o PR"
             );
-            let base = fork_point(&head, &id.public_key_hex);
-
+            let root = worktree::open_root(Path::new("."))?;
+            let ancestry = provenance::load_graph(&root, &proposed)?;
+            let base = fork_point(
+                &proposed,
+                &ancestry,
+                &provenance::address_key(&target_address)?,
+            )?;
             let pr = PullRequest::create(
                 &id,
                 target_address.clone(),
                 proposed,
                 head.clone(),
-                base.clone(),
+                Some(base),
+                ancestry,
             )?;
 
-            let out_file = out.unwrap_or_else(|| format!("pr_{}.json", pr.pr_id));
-            fsutil::atomic_write(Path::new(&out_file), &serde_json::to_vec_pretty(&pr)?)?;
+            let default_out = out.is_none();
+            let out_file = out.unwrap_or_else(|| format!(".p2pgit/outbox/pr_{}.json", pr.pr_id));
+            let bytes = serde_json::to_vec(&pr)?;
+            if default_out {
+                worktree::write_file(&root, Path::new(&out_file), bytes.as_slice())?;
+            } else {
+                fsutil::atomic_write(Path::new(&out_file), &bytes)?;
+            }
 
             info!(
                 "Pull Request {} assinado por {}",
@@ -2081,140 +2199,181 @@ async fn main() -> anyhow::Result<()> {
 
         Commands::ApprovePr { pr_file } => {
             let id = read_identity()?;
-            let pr: PullRequest = serde_json::from_str(&fs::read_to_string(&pr_file)?)?;
-
-            // 1. O PR deve ser destinado a ESTE repositório.
-            if pr.target_repo_address != id.onion_like_address {
-                anyhow::bail!(
-                    "Este PR é destinado a outro repositório ({}), não a este ({})",
-                    pr.target_repo_address,
-                    id.onion_like_address
-                );
-            }
-
-            // 2. Verifica assinatura do fork E autor do commit (anti-reencaminhamento).
-            if !pr.is_valid() {
-                anyhow::bail!(
-                    "ERRO CRÍTICO: PR com assinatura inválida ou autor do commit divergente do autor do PR. Recusado."
-                );
-            }
-
-            // 3. Bloqueios de segurança do cliente sobre o código proposto.
+            let pr: PullRequest =
+                provenance::read_json(fs::File::open(&pr_file)?, provenance::MAX_PROOF_BYTES)?;
+            anyhow::ensure!(
+                pr.target_repo_address == id.onion_like_address,
+                "PR destinado a outro repositório"
+            );
+            pr.validate()?;
             let policy = resolve_policy(cli.strict, cli.yes);
+            for object in std::iter::once(&pr.proposed_commit).chain(&pr.ancestry) {
+                network::validate_commit_content(object, policy)?;
+            }
             client_download_guard(&pr.proposed_commit, policy)?;
 
-            // 4/5. Base do fork = commit original de onde o fork divergiu (registrado no
-            //      PR pelo fork). Se a base NÃO é o HEAD atual, o fork não tem
-            //      os commits que fizemos desde então → desatualizado.
-            let head_hash = read_head();
-            let up_to_date = head_hash
-                .as_ref()
-                .is_some_and(|h| Some(h) == pr.base_commit_hash.as_ref());
+            let root = worktree::open_root(Path::new("."))?;
+            let _operation_lock = worktree::lock_repository(&root)?;
+            let current =
+                provenance::local_head(&root)?.context("Repositório de destino sem HEAD")?;
+            anyhow::ensure!(
+                current.author_pubkey == id.public_key_hex,
+                "HEAD de destino não pertence ao mantenedor"
+            );
+            let head_hash = current.compute_hash();
+            let up_to_date = Some(&head_hash) == pr.base_commit_hash.as_ref();
             if !up_to_date {
                 warn!(
                     "Fork desatualizado: base {} vs HEAD atual {} (o original avançou desde então).",
                     pr.base_commit_hash
                         .as_deref()
                         .map_or("desconhecida", |h| &h[..12.min(h.len())]),
-                    head_hash
-                        .as_deref()
-                        .map_or("desconhecido", |h| &h[..12.min(h.len())])
+                    &head_hash[..12.min(head_hash.len())]
                 );
             }
-
-            // 5. Conflitos: arquivos alterados dos DOIS lados desde a base.
-            //    A base precisa existir localmente (assinada e íntegra): sem ela
-            //    não há como calcular conflitos, então o PR é recusado.
-            //    PR sem base declarada (repo novo) segue apenas com aviso.
-            let base = if let Some(base_hash) = pr.base_commit_hash.as_ref() {
-                let base_commit = load_commit(base_hash)?;
-                anyhow::ensure!(
-                    base_commit.is_signature_valid(),
-                    "commit base inválido ou adulterado"
-                );
-                anyhow::ensure!(
-                    base_commit.compute_hash() == *base_hash,
-                    "commit base não corresponde ao hash informado"
-                );
-                Some(base_commit)
-            } else {
-                None
-            };
-            let current = head_hash
-                .as_ref()
-                .and_then(|h| load_commit(h).ok())
-                .filter(|c| c.is_signature_valid());
-            let mut merged_files = pr.proposed_commit.files.clone();
-            let mut base_bin = pr.proposed_commit.external_binaries.clone();
-            let mut base_deps = pr.proposed_commit.linked_repos.clone();
-            if let (Some(base), Some(current)) = (&base, &current) {
-                if let Some(head) = head_hash.as_ref() {
-                    anyhow::ensure!(
-                        is_ancestor(&base.compute_hash(), head),
-                        "base do fork não é ancestral do HEAD atual"
-                    );
-                }
-                let conflicts = detect_conflicts(current, base, &pr.proposed_commit);
-                if !conflicts.is_empty() {
-                    anyhow::bail!(
-                        "Conflito de arquivos (alterados no HEAD e no PR): {}. Resolva manualmente antes de aprovar.",
-                        conflicts.join(", ")
-                    );
-                }
-                merged_files = merge_trees(base, current, &pr.proposed_commit);
-                base_bin = merge_auxiliary(
-                    ".binary",
-                    &base.external_binaries,
-                    &current.external_binaries,
-                    &pr.proposed_commit.external_binaries,
-                )?;
-                base_deps = merge_auxiliary(
-                    ".p2pdeps",
-                    &base.linked_repos,
-                    &current.linked_repos,
-                    &pr.proposed_commit.linked_repos,
-                )?;
-            } else {
-                warn!(
-                    "Conteúdo da base ou HEAD indisponível/local inválido — conflitos não verificados."
-                );
-            }
-
-            // Persiste o commit da fork para que `merged.parent_hash` não fique dangling.
-            save_commit(&worktree::open_root(Path::new("."))?, &pr.proposed_commit)?;
-
-            // Re-assina o código aprovado com a chave privada do repositório original.
-            let merged_commit = Commit::create_signed(
+            let ours = provenance::load_graph(&root, &current)?;
+            anyhow::ensure!(
+                !provenance::contains_ancestor(
+                    &current,
+                    &ours,
+                    &pr.proposed_commit.compute_hash()
+                )?,
+                "Este PR já foi integrado"
+            );
+            let base_hash = pr.base_commit_hash.as_ref().context("PR sem base")?;
+            anyhow::ensure!(
+                provenance::contains_ancestor(&current, &ours, base_hash)?,
+                "Base do PR não pertence ao histórico atual do destino"
+            );
+            let base = provenance::load_object(&root, base_hash)?;
+            let conflicts = detect_conflicts(&current, &base, &pr.proposed_commit);
+            anyhow::ensure!(
+                conflicts.is_empty(),
+                "Conflito de arquivos: {}",
+                conflicts.join(", ")
+            );
+            let merged_files = merge_trees(&base, &current, &pr.proposed_commit);
+            let binaries = merge_manifest(
+                &base.external_binaries,
+                &current.external_binaries,
+                &pr.proposed_commit.external_binaries,
+                ".binary",
+            )?;
+            let deps = merge_manifest(
+                &base.linked_repos,
+                &current.linked_repos,
+                &pr.proposed_commit.linked_repos,
+                ".p2pdeps",
+            )?;
+            let origin = provenance::ensure_origin(&root, &id, Some(&current))?;
+            let mut merged_commit = Commit::create_signed(
                 &id,
-                Some(pr.proposed_commit.compute_hash()),
+                Some(current.compute_hash()),
                 format!(
                     "Merge PR de {}: {}",
                     pr.fork_author_pubkey, pr.proposed_commit.message
                 ),
                 merged_files,
-                base_bin,
-                base_deps,
+                binaries,
+                deps,
                 false,
             )?;
+            merged_commit.set_provenance(&id, origin, vec![pr.proposed_commit.compute_hash()])?;
+            let objects: BTreeMap<String, Commit> = ours
+                .into_iter()
+                .chain(pr.ancestry.iter().cloned())
+                .chain([current.clone(), pr.proposed_commit.clone()])
+                .map(|c| (c.compute_hash(), c))
+                .collect();
+            let ancestry: Vec<_> = objects.values().cloned().collect();
+            provenance::validate_graph(&merged_commit, &ancestry)?;
 
             worktree::validate_commit_paths(&merged_commit)?;
-            let root = std::env::current_dir()?;
-            apply_files_transactionally(
-                &root,
-                &merged_commit.files,
-                current.as_ref().map(|c| &c.files),
-                true,
+            let root = worktree::open_root(Path::new("."))?;
+            worktree::preflight_file(&root, Path::new(HEAD_FILE))?;
+            worktree::preflight_file(&root, &commit_record_path(&merged_commit.compute_hash()))?;
+            worktree::preflight_commit(&root, &merged_commit)?;
+            let hash = merged_commit.compute_hash();
+            let record = serde_json::to_vec_pretty(&merged_commit)?;
+            let mut staged_ancestors = Vec::new();
+            for (ancestor_hash, ancestor) in &objects {
+                staged_ancestors.push(worktree::stage_file(
+                    &root,
+                    &commit_record_path(ancestor_hash),
+                    serde_json::to_vec(ancestor)?.as_slice(),
+                )?);
+            }
+            let staged_record =
+                worktree::stage_file(&root, &commit_record_path(&hash), record.as_slice())?;
+            let staged_head = worktree::stage_file(&root, Path::new(HEAD_FILE), hash.as_bytes())?;
+            // Refuse to discard uncommitted tracked contents or manifest edits.
+            for (path, content) in &current.files {
+                let mut file = worktree::read_existing_file(&root, Path::new(path))?
+                    .context("Arquivo local removido sem commit")?;
+                let mut bytes = Vec::new();
+                std::io::Read::take(&mut file, repo::MAX_COMMIT_SIZE_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                anyhow::ensure!(
+                    bytes == content.as_bytes(),
+                    "Alteração local sem commit em {path}"
+                );
+            }
+            let local_bins: Vec<BinaryManifestEntry> = provenance::read_json(
+                fs::File::open(BINARIES_FILE)?,
+                provenance::MAX_OBJECT_BYTES,
             )?;
-            let binary_manifest = serde_json::to_string_pretty(&merged_commit.external_binaries)?;
-            let deps_manifest = serde_json::to_string_pretty(&merged_commit.linked_repos)?;
-            apply_manifest_transactionally(
+            let local_deps: Vec<LinkedRepository> =
+                provenance::read_json(fs::File::open(DEPS_FILE)?, provenance::MAX_OBJECT_BYTES)?;
+            anyhow::ensure!(
+                local_bins == current.external_binaries && local_deps == current.linked_repos,
+                "Manifestos locais alterados sem commit"
+            );
+            let mut staged_files = Vec::new();
+            for (path, content) in &merged_commit.files {
+                if !current.files.contains_key(path) {
+                    anyhow::ensure!(
+                        worktree::read_existing_file(&root, Path::new(path))?.is_none(),
+                        "Arquivo local não rastreado seria substituído: {path}"
+                    );
+                }
+                staged_files.push(worktree::stage_file(
+                    &root,
+                    Path::new(path),
+                    content.as_bytes(),
+                )?);
+            }
+            staged_files.push(worktree::stage_file(
                 &root,
-                &[(BINARIES_FILE, binary_manifest), (DEPS_FILE, deps_manifest)],
-            )?;
-            let dir = worktree::open_root(&root)?;
-            worktree::preflight_file(&dir, Path::new(HEAD_FILE))?;
-            worktree::preflight_file(&dir, &commit_record_path(&merged_commit.compute_hash()))?;
-            let hash = save_commit(&dir, &merged_commit)?;
+                Path::new(BINARIES_FILE),
+                serde_json::to_vec(&merged_commit.external_binaries)?.as_slice(),
+            )?);
+            staged_files.push(worktree::stage_file(
+                &root,
+                Path::new(DEPS_FILE),
+                serde_json::to_vec(&merged_commit.linked_repos)?.as_slice(),
+            )?);
+            for path in current
+                .files
+                .keys()
+                .filter(|path| !merged_commit.files.contains_key(*path))
+            {
+                worktree::preflight_file(&root, Path::new(path))?;
+            }
+            for staged in staged_ancestors {
+                staged.publish()?;
+            }
+            staged_record.publish()?;
+            for staged in staged_files {
+                staged.publish()?;
+            }
+            for path in current
+                .files
+                .keys()
+                .filter(|path| !merged_commit.files.contains_key(*path))
+            {
+                worktree::remove_file(&root, Path::new(path))?;
+            }
+            staged_head.publish()?;
             info!("PR aprovado! Novo commit oficial assinado: {}", hash);
             info!(
                 "Merge aplicado ao diretório de trabalho ({} arquivo(s)).",
@@ -2269,7 +2428,7 @@ async fn main() -> anyhow::Result<()> {
 
             if valid.is_empty() {
                 info!(
-                    "Nenhum PR válido para {} (o daemon precisa estar ouvindo 'p2pgit/pr/{}/v1').",
+                    "Nenhum PR válido para {} (o daemon precisa estar ouvindo 'p2pgit/pr/{}/v2').",
                     id.onion_like_address, id.onion_like_address
                 );
                 return Ok(());
@@ -2294,17 +2453,41 @@ async fn main() -> anyhow::Result<()> {
             let file = worktree::read_existing_file(&root, Path::new(IDENTITY_FILE))?
                 .context("Esta pasta não contém um repositório GitTorrent inicializado.")?;
             let id: RepoIdentity = serde_json::from_reader(file)?;
+            anyhow::ensure!(
+                provenance::address_key(&id.onion_like_address)? == id.public_key_hex,
+                "Identidade local adulterada"
+            );
+            let origin = provenance::load_origin(&root)?;
+            if let Some(origin) = &origin {
+                anyhow::ensure!(
+                    origin.author_pubkey == id.public_key_hex,
+                    "Origem diverge da identidade local"
+                );
+            }
+            let head = provenance::local_head(&root)?;
+            if let (Some(origin), Some(head)) = (&origin, &head) {
+                if head.author_pubkey == id.public_key_hex && head.origin.is_some() {
+                    anyhow::ensure!(
+                        head.origin.as_ref() == Some(origin),
+                        "Declaração local de origem diverge do HEAD assinado"
+                    );
+                }
+            }
+
             if json {
-                let upstream = fs::read_to_string(".p2pgit/upstream")
-                    .ok()
-                    .filter(|value| RepoIdentity::verify_address(value).is_ok());
+                let upstream = origin
+                    .as_ref()
+                    .and_then(|o| o.upstream.as_ref())
+                    .map(|s| &s.address);
                 println!(
                     "{}",
                     serde_json::json!({"address": id.onion_like_address,
-                    "head": read_head(), "upstream": upstream})
+                    "head": head.as_ref().map(Commit::compute_hash), "upstream": upstream,
+                    "origin_verified": origin.is_some()})
                 );
                 return Ok(());
             }
+
             info!("Endereço : {}", id.onion_like_address);
             info!("Pubkey   : {}", id.public_key_hex);
             match read_head() {
@@ -2320,18 +2503,85 @@ async fn main() -> anyhow::Result<()> {
             }
         }
 
-        Commands::Verify { target } => {
+        Commands::Verify {
+            target,
+            owner,
+            chain,
+        } => {
             let policy = resolve_policy(cli.strict, cli.yes);
-            if target.ends_with(".p2pgit") {
+            if target.ends_with(".p2pgit") && !Path::new(&target).exists() {
+                anyhow::ensure!(
+                    !chain,
+                    "Para verificar a cadeia, forneça uma pasta ou bundle local"
+                );
                 let key = RepoIdentity::verify_address(&target)?;
-                info!("Endereço VÁLIDO: {}", target);
-                info!("Chave pública: {}", hex::encode(key.to_bytes()));
+                if let Some(expected) = owner {
+                    anyhow::ensure!(
+                        target == expected,
+                        "Endereço difere do proprietário esperado"
+                    );
+                }
+                info!(
+                    "Endereço VÁLIDO: {} (chave pública {})",
+                    target,
+                    hex::encode(key.to_bytes())
+                );
             } else {
-                let commit: Commit = serde_json::from_str(&fs::read_to_string(&target)?)?;
-                client_download_guard(&commit, policy)?;
-                info!("Commit VÁLIDO: {}", commit.compute_hash());
-                info!("Autor: {}", commit.author_pubkey);
+                let path = Path::new(&target);
+                let bundle = if path.is_dir() {
+                    let root = worktree::open_existing_root(path)?.context("Pasta ausente")?;
+                    let head = provenance::local_head(&root)?.context("Sem HEAD")?;
+                    let ancestry = provenance::load_graph(&root, &head)?;
+                    provenance::CommitBundle { head, ancestry }
+                } else if chain {
+                    provenance::read_bundle(path)?
+                } else {
+                    let head: Commit =
+                        provenance::read_json(fs::File::open(path)?, provenance::MAX_OBJECT_BYTES)?;
+                    provenance::CommitBundle {
+                        head,
+                        ancestry: vec![],
+                    }
+                };
+                if let Some(expected) = owner {
+                    anyhow::ensure!(
+                        provenance::address_key(&expected)? == bundle.head.author_pubkey,
+                        "Autor não corresponde ao proprietário esperado"
+                    );
+                }
+                for commit in std::iter::once(&bundle.head).chain(&bundle.ancestry) {
+                    network::validate_commit_content(commit, policy)?;
+                }
+                info!("Commit VÁLIDO: {}", bundle.head.compute_hash());
+                info!("Autor: {}", bundle.head.author_pubkey);
+                if chain || path.is_dir() {
+                    info!(
+                        "Cadeia completa validada: {} objeto(s)",
+                        bundle.ancestry.len() + 1
+                    );
+                }
             }
+        }
+        Commands::Export { out } => {
+            let root = worktree::open_root(Path::new("."))?;
+            let head = provenance::local_head(&root)?.context("Sem HEAD para exportar")?;
+            let ancestry = provenance::load_graph(&root, &head)?;
+            let bundle = provenance::CommitBundle { head, ancestry };
+            anyhow::ensure!(!out.exists(), "Destino já existe");
+            let bytes = serde_json::to_vec(&bundle)?;
+            anyhow::ensure!(
+                bytes.len() <= provenance::MAX_PROOF_BYTES,
+                "Bundle excede 8 MiB"
+            );
+            let parent = out
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let mut file = tempfile::NamedTempFile::new_in(parent)?;
+            file.write_all(&bytes)?;
+            file.as_file().sync_all()?;
+            file.persist_noclobber(&out)?;
+            info!("Histórico assinado exportado: {}", out.display());
         }
 
         Commands::CheckBinary { file, expected_md5 } => {

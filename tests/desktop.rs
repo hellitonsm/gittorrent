@@ -105,3 +105,149 @@ fn encrypted_profile_forks_commits_and_delivers_a_verifiable_pr() {
         "alterado"
     );
 }
+
+#[test]
+fn mnemonic_restores_existing_signer_and_exports_private_backups() {
+    let scratch = tempfile::tempdir().unwrap();
+    let home = scratch.path().join("home");
+    let restored_home = scratch.path().join("restored");
+    let invalid_home = scratch.path().join("invalid");
+    for dir in [&home, &restored_home, &invalid_home] {
+        fs::create_dir(dir).unwrap();
+    }
+    let generated: Value =
+        serde_json::from_slice(&ok(run(&home, &home, &["profile", "generate"], ""))).unwrap();
+    let phrase = generated["mnemonic"].as_str().unwrap();
+    assert_eq!(phrase.split_whitespace().count(), 24);
+    let profile = home.join(".p2pgit/desktop/profile.json");
+    assert!(
+        !profile.exists(),
+        "a geração deve manter a chave apenas em memória"
+    );
+    let input = serde_json::json!({"mnemonic": phrase, "password": "senha local"}).to_string();
+    ok(run(&home, &home, &["profile", "restore"], &input));
+    let original_vault = fs::read(&profile).unwrap();
+    let vault: Value = serde_json::from_slice(&original_vault).unwrap();
+    assert!(vault.get("seed").is_none());
+    let revealed: Value = serde_json::from_slice(&ok(run(
+        &home,
+        &home,
+        &["profile", "mnemonic"],
+        "senha local",
+    )))
+    .unwrap();
+    assert_eq!(revealed["mnemonic"], phrase);
+    let wrong = run(&home, &home, &["profile", "mnemonic"], "incorreta");
+    assert!(!wrong.status.success());
+    assert!(!String::from_utf8_lossy(&wrong.stderr).contains(phrase));
+    assert!(!run(&home, &home, &["profile", "restore"], &input)
+        .status
+        .success());
+    assert_eq!(fs::read(&profile).unwrap(), original_vault);
+
+    let backup = scratch.path().join("key.json");
+    ok(run(
+        &home,
+        &home,
+        &["profile", "export", "--out", backup.to_str().unwrap()],
+        "",
+    ));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&backup).unwrap()).unwrap(),
+        vault
+    );
+    assert!(!run(
+        &home,
+        &home,
+        &["profile", "export", "--out", backup.to_str().unwrap()],
+        ""
+    )
+    .status
+    .success());
+    let words = scratch.path().join("words.txt");
+    ok(run(
+        &home,
+        &home,
+        &["profile", "save-words", "--out", words.to_str().unwrap()],
+        &input,
+    ));
+    assert!(fs::read_to_string(&words).unwrap().contains(phrase));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [&profile, &backup, &words] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+    ok(run(&home, &home, &["new", "original"], "senha local"));
+    let repo = home.join("original");
+    fs::write(repo.join("app.txt"), "primeiro").unwrap();
+    ok(run(
+        &home,
+        &repo,
+        &["commit", "-m", "inicial"],
+        "senha local",
+    ));
+    let public: Value =
+        serde_json::from_slice(&fs::read(repo.join(".p2pgit/identity.json")).unwrap()).unwrap();
+    // The same words restore the master key without the old local password.
+    let restored = serde_json::json!({"mnemonic": phrase, "password": null}).to_string();
+    ok(run(
+        &restored_home,
+        &restored_home,
+        &["profile", "restore"],
+        &restored,
+    ));
+    fs::write(repo.join("app.txt"), "depois da recuperação").unwrap();
+    ok(run(
+        &restored_home,
+        &repo,
+        &["commit", "-m", "recuperado"],
+        "",
+    ));
+    let head = fs::read_to_string(repo.join(".p2pgit/HEAD")).unwrap();
+    let commit: Value = serde_json::from_slice(
+        &fs::read(repo.join(format!(".p2pgit/commit_{head}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(commit["author_pubkey"], public["public_key_hex"]);
+    let unsafe_export = repo.join("backup.json");
+    assert!(!run(
+        &home,
+        &home,
+        &[
+            "profile",
+            "export",
+            "--out",
+            unsafe_export.to_str().unwrap()
+        ],
+        ""
+    )
+    .status
+    .success());
+    assert!(!unsafe_export.exists());
+    let invalid = serde_json::json!({"mnemonic": "abandon ".repeat(24)}).to_string();
+    assert!(!run(
+        &invalid_home,
+        &invalid_home,
+        &["profile", "restore"],
+        &invalid
+    )
+    .status
+    .success());
+    for password in ["".to_string(), "senha\n".to_string(), "x".repeat(4097)] {
+        let unsupported = serde_json::json!({"mnemonic": phrase, "password": password}).to_string();
+        assert!(!run(
+            &invalid_home,
+            &invalid_home,
+            &["profile", "restore"],
+            &unsupported
+        )
+        .status
+        .success());
+    }
+    assert!(!invalid_home.join(".p2pgit/desktop/profile.json").exists());
+}

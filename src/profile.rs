@@ -10,7 +10,7 @@ use std::{
     num::NonZeroU32,
     path::{Path, PathBuf},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const AAD: &[u8] = b"p2pgit desktop profile v1";
 const ROUNDS: u32 = 600_000;
@@ -115,28 +115,142 @@ impl Vault {
 }
 
 pub fn create(encrypt: bool) -> anyhow::Result<()> {
+    let key = Zeroizing::new(random());
+    let password = if encrypt { Some(password()?) } else { None };
+    persist(&key, password.as_deref().map(Vec::as_slice))
+}
+
+fn persist(key: &[u8; 32], password: Option<&[u8]>) -> anyhow::Result<()> {
     let path = profile_path()?;
-    let parent = path.parent().unwrap();
-    ensure!(
-        !path.try_exists()?,
-        "Já existe uma chave principal nesta máquina."
-    );
-    fsutil::restrict_directory(parent)?;
-    let seed = Zeroizing::new(random());
-    let vault = if encrypt {
-        Vault::seal(&seed, &password()?)?
-    } else {
-        Vault::Plain { seed: *seed }
+    fsutil::restrict_directory(path.parent().unwrap())?;
+    let vault = match password {
+        Some(password) => {
+            ensure!(
+                !password.is_empty(),
+                "Informe uma senha ou desative a criptografia."
+            );
+            ensure!(
+                password.len() <= 4096 && !password.ends_with(b"\n"),
+                "A senha deve ter até 4096 bytes e não pode terminar com uma quebra de linha."
+            );
+            Vault::seal(key, password)?
+        }
+        None => Vault::Plain { seed: *key },
     };
+    let mut serialized = Zeroizing::new(serde_json::to_vec_pretty(&vault)?);
+    private_export(&path, &serialized)?;
+    serialized.zeroize();
+    Ok(())
+}
+
+// Never truncate an existing key or backup. The temp file is private before any
+// secret bytes are written, including on Windows where the DACL is applied first.
+fn private_export(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     fsutil::restrict_owner_readwrite(tmp.path())?;
-    serde_json::to_writer(&mut tmp, &vault)?;
+    tmp.write_all(bytes)?;
     tmp.flush()?;
     tmp.as_file().sync_all()?;
-    tmp.persist_noclobber(&path)?;
+    tmp.persist_noclobber(path).map_err(|error| {
+        anyhow::anyhow!(
+            "Não foi possível salvar o arquivo. Escolha um nome livre. {}",
+            error.error
+        )
+    })?;
     #[cfg(unix)]
     fs::File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+#[derive(Deserialize, zeroize::ZeroizeOnDrop)]
+struct RecoveryInput {
+    mnemonic: String,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+fn recovery_input() -> anyhow::Result<RecoveryInput> {
+    ensure!(
+        !io::stdin().is_terminal(),
+        "Envie os dados privados pela entrada padrão."
+    );
+    let mut bytes = Zeroizing::new(Vec::new());
+    io::stdin().take(8193).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= 8192,
+        "Dados de recuperação excedem o limite."
+    );
+    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("Dados de recuperação inválidos."))
+}
+
+fn print_words(key: &[u8; 32]) -> anyhow::Result<()> {
+    let phrase = crate::mnemonic::encode(key);
+    // This explicit private command is consumed through a pipe by the GUI.
+    // Do not use tracing or include its output in the activity log.
+    #[derive(Serialize)]
+    struct Words<'a> {
+        mnemonic: &'a str,
+    }
+    let json = Zeroizing::new(serde_json::to_vec(&Words { mnemonic: &phrase })?);
+    io::stdout().write_all(&json)?;
+    Ok(())
+}
+
+pub fn generate_words() -> anyhow::Result<()> {
+    print_words(&Zeroizing::new(random()))
+}
+
+pub fn restore() -> anyhow::Result<()> {
+    let input = recovery_input()?;
+    let key = crate::mnemonic::decode(&input.mnemonic)?;
+    persist(&key, input.password.as_deref().map(str::as_bytes))
+}
+
+pub fn check_words() -> anyhow::Result<()> {
+    let input = recovery_input()?;
+    print_words(&*crate::mnemonic::decode(&input.mnemonic)?)
+}
+
+pub fn show_words() -> anyhow::Result<()> {
+    print_words(&*unlock()?)
+}
+
+fn backup_destination(path: &Path) -> anyhow::Result<()> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let parent = absolute
+        .parent()
+        .context("Arquivo sem pasta de destino")?
+        .canonicalize()?;
+    ensure!(
+        !parent
+            .ancestors()
+            .any(|dir| dir.join(".p2pgit/identity.json").is_file()),
+        "Salve o backup fora das pastas dos repositórios para evitar incluí-lo em um commit."
+    );
+    Ok(())
+}
+
+pub fn export(path: &Path) -> anyhow::Result<()> {
+    backup_destination(path)?;
+    let vault: Vault = fsutil::read_private_json(&profile_path()?)?;
+    private_export(path, &Zeroizing::new(serde_json::to_vec_pretty(&vault)?))
+}
+
+pub fn save_words(path: &Path) -> anyhow::Result<()> {
+    backup_destination(path)?;
+    let input = recovery_input()?;
+    let key = crate::mnemonic::decode(&input.mnemonic)?;
+    let phrase = crate::mnemonic::encode(&key);
+    let text = Zeroizing::new(format!("GitTorrent · Palavras de recuperação (24 palavras, em ordem)\n\n{}\n\nEste arquivo contém a chave principal sem criptografia. Guarde-o em local privado e offline.\nPara recuperar os endereços dos projetos, preserve também a pasta .p2pgit de cada repositório.\n", phrase.as_str()));
+    private_export(path, text.as_bytes())
 }
 
 pub fn status() -> anyhow::Result<()> {
@@ -177,14 +291,18 @@ impl RepositoryKey {
         RepoIdentity::from_seed(tag.as_ref().try_into().unwrap(), None)
     }
 
-    pub fn new() -> anyhow::Result<Self> {
+    pub fn new_with_signer() -> anyhow::Result<(Self, RepoIdentity)> {
         let id = random();
-        let mut public = Self::derive(&*unlock()?, &id);
+        let signer = Self::derive(&*unlock()?, &id);
+        let mut public = signer.clone();
         public.private_key_hex = None;
-        Ok(Self {
-            profile_key_id: id,
-            public,
-        })
+        Ok((
+            Self {
+                profile_key_id: id,
+                public,
+            },
+            signer,
+        ))
     }
 
     fn signer(self) -> anyhow::Result<RepoIdentity> {

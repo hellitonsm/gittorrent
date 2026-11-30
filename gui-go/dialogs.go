@@ -16,6 +16,10 @@ func (d *desktop) identityDialog() {
 	if d.busy {
 		return
 	}
+	if !d.profile.Exists {
+		d.onboardingDialog()
+		return
+	}
 	if d.unlocked && d.profile.Exists {
 		protection := "Proteção pelas permissões do sistema"
 		if d.profile.Encrypted {
@@ -35,97 +39,37 @@ func (d *desktop) identityDialog() {
 		if !d.profile.Encrypted {
 			lock.Disable()
 		}
-		popup := dialog.NewCustom("Identidade local", "Fechar", container.NewVBox(text, lock), d.window)
+		popup := dialog.NewCustom("Identidade local", "Fechar", container.NewVBox(text,
+			widget.NewButton("Mostrar palavras de recuperação", d.showRecoveryWords),
+			widget.NewButton("Salvar arquivo da chave…", func() { d.exportIdentityDialog(nil) }), lock), d.window)
 		popup.Resize(fyne.NewSize(620, 300))
 		popup.Show()
 		return
 	}
 	password := widget.NewPasswordEntry()
 	password.SetPlaceHolder("Senha da chave principal")
-	confirm := widget.NewPasswordEntry()
-	confirm.SetPlaceHolder("Repita a senha")
-	encrypted := true
-	protect := widget.NewCheck("Criptografar a chave com senha", func(enabled bool) {
-		encrypted = enabled
-		if enabled {
-			password.Enable()
-			confirm.Enable()
-		} else {
-			password.Disable()
-			confirm.Disable()
-		}
-	})
-	protect.SetChecked(true)
-	heading := "Desbloquear identidade"
-	action := "Desbloquear"
-	items := []*widget.FormItem{}
-	if !d.profile.Exists {
-		heading = "Configuração inicial"
-		action = "Criar chave"
-		items = append(items, widget.NewFormItem("Proteção", protect))
-	}
-	items = append(items, widget.NewFormItem("Senha", password))
-	if !d.profile.Exists {
-		items = append(items, widget.NewFormItem("Confirmar senha", confirm))
-	}
-	form := widget.NewForm(items...)
-	description := caption("A chave principal gera uma identidade distinta para cada repositório.\n" + d.profile.Path)
-	errorLabel := caption("")
 	var popup *dialog.CustomDialog
-	submit := widget.NewButton(action, nil)
-	submit.OnTapped = func() {
+	submit := primary("Desbloquear", func() {
 		if d.busy {
 			return
 		}
-		if (d.profile.Exists || encrypted) && password.Text == "" {
-			errorLabel.SetText("Informe a senha.")
-			return
-		}
-		if !d.profile.Exists && encrypted && password.Text != confirm.Text {
-			errorLabel.SetText("As senhas precisam ser iguais.")
+		if password.Text == "" {
 			return
 		}
 		secret := []byte(password.Text)
-		if !d.profile.Exists && !encrypted {
-			secret = nil
-		}
 		password.SetText("")
-		confirm.SetText("")
-		args := []string{"profile", "unlock"}
-		if !d.profile.Exists {
-			args = []string{"profile", "create"}
-			if encrypted {
-				args = append(args, "--encrypt")
-			}
-		}
-		// Keep the form open after a bad password so the user can retry.
-		d.run("Abrindo chave local…", func(ctx context.Context) (func(), error) {
-			_, err := d.backend.run(ctx, "", secret, args...)
+		d.run("Desbloqueando identidade…", func(ctx context.Context) (func(), error) {
+			_, err := d.backend.run(ctx, "", secret, "profile", "unlock")
 			if err != nil {
-				for i := range secret {
-					secret[i] = 0
-				}
+				clear(secret)
 				return nil, err
 			}
-			status, err := d.backend.profile(ctx)
-			if err != nil {
-				for i := range secret {
-					secret[i] = 0
-				}
-				return nil, err
-			}
-			return func() {
-				d.clearSecret()
-				d.secret = secret
-				d.profile = status
-				d.unlocked = true
-				d.updateIdentity()
-				popup.Hide()
-			}, nil
+			return func() { d.clearSecret(); d.secret = secret; d.unlocked = true; d.updateIdentity(); popup.Hide() }, nil
 		})
-	}
-	popup = dialog.NewCustom(heading, "Fechar", container.NewVBox(description, form, errorLabel, submit), d.window)
-	popup.Resize(fyne.NewSize(640, 360))
+	})
+	popup = dialog.NewCustom("Desbloquear identidade", "Fechar", container.NewVBox(caption(d.profile.Path), widget.NewForm(widget.NewFormItem("Senha", password)), submit), d.window)
+	popup.SetOnClosed(func() { password.SetText("") })
+	popup.Resize(fyne.NewSize(640, 280))
 	popup.Show()
 }
 

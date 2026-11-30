@@ -7,7 +7,7 @@
 //! - `<endereço>#<hash>`  → commits do histórico
 //! - `alias:<ns>:<alias>` → AliasEnvelope (registro mutável BEP-44 style)
 //!
-//! Toda entrada/saída de registro passa por `network::validate_commit_record`.
+//! HEADs, objetos e aliases possuem validadores próprios antes do uso/publicação.
 //!
 //! Arquitetura: o `Swarm` vive em uma task de eventos em background
 //! (o swarm precisa ser polulado continuamente para responder a conexões
@@ -26,8 +26,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::identity::RepoIdentity;
 use crate::network::{
-    alias_record_key, commit_record_key, validate_commit_record, AliasEnvelope, AliasRegistry,
-    GuardPolicy, HeadAnnouncement, DEFAULT_NAMESPACE,
+    alias_record_key, commit_record_key, object_record_key, validate_commit_record,
+    validate_object_record, AliasEnvelope, AliasRegistry, GuardPolicy, HeadAnnouncement,
+    DEFAULT_NAMESPACE,
 };
 use crate::repo::{Commit, PullRequest};
 
@@ -40,8 +41,8 @@ const PUT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Tentativas de `get_record` quando nenhum par responde (modo Client do par
 /// recém-conectado — o identify pode ainda estar em andamento).
 const GET_ATTEMPTS: u32 = 5;
-/// Commit de 512 KB + margem (padrão do libp2p é 16 KB, insuficiente).
-const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
+/// A PR can carry a bounded graph; individual commit objects remain <= 2 MiB.
+const MAX_RECORD_BYTES: usize = crate::provenance::MAX_PROOF_BYTES + 16 * 1024;
 /// TTL dos registros (padrão do libp2p é 36 h — curto demais para commits).
 const RECORD_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
 
@@ -215,7 +216,7 @@ fn handle_cmd(swarm: &mut Swarm<Behaviour>, cmd: NodeCommand) {
 pub struct FetchedRepo {
     pub address: String,
     pub head: Commit,
-    /// Ancestrais do HEAD (mais recentes primeiro), quando presentes na rede.
+    /// Complete reachable graph, excluding HEAD; order is not significant.
     pub chain: Vec<Commit>,
 }
 
@@ -253,9 +254,13 @@ impl P2pNode {
                 cfg.set_query_timeout(Duration::from_secs(60));
                 let kademlia = kad::Behaviour::with_config(peer_id, store, cfg);
 
+                let gossip_config = gossipsub::ConfigBuilder::default()
+                    .max_transmit_size(MAX_RECORD_BYTES)
+                    .build()
+                    .map_err(|e| BehaviourError(format!("gossipsub config: {e}")))?;
                 let gossipsub = gossipsub::Behaviour::new(
                     gossipsub::MessageAuthenticity::Signed(key.clone()),
-                    gossipsub::Config::default(),
+                    gossip_config,
                 )
                 .map_err(|e| BehaviourError(format!("gossipsub: {}", e)))?;
 
@@ -674,6 +679,7 @@ async fn resolve_address(node: &mut P2pNode, target: &str) -> anyhow::Result<Str
         "registro de alias '{key}' com assinatura inválida"
     );
     remember_alias_seq(&key, envelope.seq)?;
+    crate::trust::accept_alias(&crate::trust::cache_path()?, &alias, &namespace, &envelope)?;
     println!("Alias '{key}' -> {}", envelope.record.target_address);
     Ok(envelope.record.target_address)
 }
@@ -727,38 +733,51 @@ pub async fn fetch_commit(
     let mut node = P2pNode::new(parse_bootstrap(bootstrap)?, parse_relays(relays)?).await?;
     let address = resolve_address(&mut node, target).await?;
 
+    fetch_objects(&mut node, address, policy, &crate::trust::cache_path()?).await
+}
+
+async fn fetch_objects(
+    node: &mut P2pNode,
+    address: String,
+    policy: GuardPolicy,
+    trust_path: &std::path::Path,
+) -> anyhow::Result<FetchedRepo> {
     // 2. HEAD sob `<endereço>`.
     let head_bytes = node
         .get_record(&address)
         .await?
         .ok_or_else(|| anyhow!("nenhum commit publicado sob {address}"))?;
-    let head = validate_commit_record(&address, &head_bytes, policy)?;
-
-    // 3. Histórico: `<endereço>#<parent_hash>` até a raiz ou ausência.
+    let (head, envelope) = crate::network::decode_head_record(&address, &head_bytes, policy)?;
     let mut chain = Vec::new();
-    let mut visited = HashSet::new();
-    let mut parent = head.parent_hash.clone();
-    while let Some(hash) = parent {
+    let mut visited = HashSet::from([head.compute_hash()]);
+    let mut pending: Vec<String> = head.parents().cloned().collect();
+    let mut total = head_bytes.len();
+    while let Some(hash) = pending.pop() {
         if !visited.insert(hash.clone()) {
-            break;
+            continue;
         }
-        let key = commit_record_key(&address, Some(&hash));
-        if let Ok(Some(bytes)) = node.get_record(&key).await {
-            match validate_commit_record(&key, &bytes, policy) {
-                Ok(c) => {
-                    parent = c.parent_hash.clone();
-                    chain.push(c);
-                }
-                Err(e) => {
-                    eprintln!("[DHT] registro '{key}' rejeitado: {e}");
-                    break;
-                }
-            }
-        } else {
-            eprintln!("[DHT] '{key}' ausente — histórico incompleto (commit de fork não semeado?)");
-            break;
-        }
+        anyhow::ensure!(
+            visited.len() <= crate::provenance::MAX_OBJECTS,
+            "Histórico excede limite de objetos"
+        );
+        let bytes = match node.get_record(&object_record_key(&hash)).await? {
+            Some(bytes) => bytes,
+            None => node
+                .get_record(&commit_record_key(&address, Some(&hash)))
+                .await?
+                .ok_or_else(|| anyhow!("Histórico incompleto: objeto {hash} ausente"))?,
+        };
+        total += bytes.len();
+        anyhow::ensure!(
+            total <= crate::provenance::MAX_PROOF_BYTES,
+            "Histórico excede 8 MiB"
+        );
+        let commit = validate_object_record(&hash, &bytes, policy)?;
+        pending.extend(commit.parents().cloned());
+        chain.push(commit);
     }
+    crate::provenance::validate_graph(&head, &chain)?;
+    crate::trust::accept_head(trust_path, &address, &head, envelope.as_ref())?;
 
     Ok(FetchedRepo {
         address,
@@ -803,7 +822,7 @@ pub async fn resolve_target_address(
 
 /// Tópico gossipsub dos PRs destinados a um endereço.
 pub fn pr_topic(target: &str) -> String {
-    format!("p2pgit/pr/{}/v1", target)
+    format!("p2pgit/pr/{}/v2", target)
 }
 
 /// Chave do registro de um PR na DHT.
@@ -925,7 +944,7 @@ pub async fn list_prs(
         let key = pr_record_key(target, &pr_id);
         if let Some(bytes) = node.get_record(&key).await? {
             if let Ok(pr) = serde_json::from_slice::<PullRequest>(&bytes) {
-                if pr.is_valid() && pr.target_repo_address == target {
+                if pr.is_valid() && pr.target_repo_address == target && pr.pr_id == pr_id {
                     prs.push(pr);
                 }
             }
@@ -1040,43 +1059,43 @@ async fn seed_local_repo_with_identity(
     node: &mut P2pNode,
     id: &RepoIdentity,
 ) -> anyhow::Result<usize> {
-    let head = std::fs::read_to_string(".p2pgit/HEAD")?.trim().to_string();
+    let root = crate::worktree::open_root(std::path::Path::new("."))?;
+    let head =
+        crate::provenance::local_head(&root)?.ok_or_else(|| anyhow!("Sem HEAD para publicar"))?;
+    anyhow::ensure!(
+        head.author_pubkey == id.public_key_hex,
+        "HEAD de outra identidade; faça um commit próprio antes de publicar"
+    );
+    let ancestry = crate::provenance::load_graph(&root, &head)?;
+    let record = crate::trust::publication(
+        std::path::Path::new(".p2pgit/published-head.json"),
+        id,
+        &head,
+    )?;
     let mut seeded = 0;
-
-    // Commits: cada arquivo é conferido contra o próprio hash antes de sair daqui.
-    for entry in std::fs::read_dir(".p2pgit")? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        let Some(hash) = name
-            .strip_prefix("commit_")
-            .and_then(|s| s.strip_suffix(".json"))
-        else {
-            continue;
-        };
-        let bytes = std::fs::read(entry.path())?;
-        let commit: Commit = serde_json::from_slice(&bytes)?;
-        if commit.compute_hash() != hash {
-            eprintln!("[seed] '{name}' não corresponde ao hash do arquivo — ignorado");
-            continue;
-        }
-        // O HEAD é publicado sob a chave plana (resolução de "último commit")
-        // E sob `<endereço>#<hash>` — dependências `.p2pdeps` fixam o hash e
-        // precisam encontrá-lo mesmo quando ele ainda é o HEAD.
-        let address = &id.onion_like_address;
-        let is_head = hash == head;
-        let keys = if is_head {
-            vec![
-                commit_record_key(address, None),
-                commit_record_key(address, Some(hash)),
-            ]
-        } else {
-            vec![commit_record_key(address, Some(hash))]
-        };
-        for key in keys {
-            node.put_record(&key, bytes.clone()).await?;
+    // Publish authenticated objects first and mutable authority last.
+    for commit in std::iter::once(&head).chain(&ancestry) {
+        let hash = commit.compute_hash();
+        let bytes = serde_json::to_vec(commit)?;
+        validate_object_record(&hash, &bytes, GuardPolicy::AllowAllAfterWarning)?;
+        node.put_record(&object_record_key(&hash), bytes.clone())
+            .await?;
+        seeded += 1;
+        if commit.author_pubkey == id.public_key_hex {
+            let key = commit_record_key(&id.onion_like_address, Some(&hash));
+            validate_commit_record(&key, &bytes, GuardPolicy::AllowAllAfterWarning)?;
+            node.put_record(&key, bytes).await?;
             seeded += 1;
         }
     }
+    let bytes = serde_json::to_vec(&record)?;
+    validate_commit_record(
+        &id.onion_like_address,
+        &bytes,
+        GuardPolicy::AllowAllAfterWarning,
+    )?;
+    node.put_record(&id.onion_like_address, bytes).await?;
+    seeded += 1;
 
     // Aliases deste repositório, como registros mutáveis assinados.
     if let Ok(registry) = AliasRegistry::load(std::path::Path::new(".p2pgit/aliases.json")) {
@@ -1169,8 +1188,9 @@ where
 
     // Anuncia o HEAD local (falha silenciosamente sem peers conectados).
     if let Some(id) = &local_identity {
-        if let Ok(head) = std::fs::read_to_string(".p2pgit/HEAD") {
-            let ann = HeadAnnouncement::new(&id, head.trim())?;
+        let root = crate::worktree::open_root(std::path::Path::new("."))?;
+        if let Ok(Some(head)) = crate::provenance::local_head(&root) {
+            let ann = HeadAnnouncement::new(&id, &head.compute_hash())?;
             match node
                 .gossip_publish(ANNOUNCE_TOPIC, serde_json::to_vec(&ann)?)
                 .await
@@ -1594,6 +1614,60 @@ mod tests {
             }
         }
         assert_eq!(found.as_deref(), Some(b"valor-p2pgit".as_ref()));
+    }
+
+    #[tokio::test]
+    async fn two_nodes_fetch_complete_signed_merge_across_identities() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (owner, _, base, fork) = crate::provenance::tests::fork_fixture();
+        let mut merged = crate::provenance::tests::signed(
+            &owner,
+            Some(base.compute_hash()),
+            base.origin.clone().unwrap(),
+        );
+        merged
+            .set_provenance(
+                &owner,
+                base.origin.clone().unwrap(),
+                vec![fork.compute_hash()],
+            )
+            .unwrap();
+        let mut consumer = P2pNode::new(vec![], vec![]).await.unwrap();
+        let mut publisher = P2pNode::new(vec![consumer.dialable_addrs()[0].clone()], vec![])
+            .await
+            .unwrap();
+        for commit in [&base, &fork, &merged] {
+            publisher
+                .put_record(
+                    &object_record_key(&commit.compute_hash()),
+                    serde_json::to_vec(commit).unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        let head = crate::trust::HeadRecord::create(&owner, merged.clone(), 1).unwrap();
+        publisher
+            .put_record(
+                &owner.onion_like_address,
+                serde_json::to_vec(&head).unwrap(),
+            )
+            .await
+            .unwrap();
+        let fetched = fetch_objects(
+            &mut consumer,
+            owner.onion_like_address.clone(),
+            GuardPolicy::DenyAll,
+            &temporary.path().join("trust.json"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fetched.head.compute_hash(), merged.compute_hash());
+        assert_eq!(fetched.chain.len(), 2);
+        assert!(fetched
+            .chain
+            .iter()
+            .any(|commit| commit.author_pubkey == fork.author_pubkey));
+        crate::provenance::validate_graph(&fetched.head, &fetched.chain).unwrap();
     }
 
     #[test]
