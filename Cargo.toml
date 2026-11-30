@@ -9,6 +9,7 @@ description = "Git descentralizado sobre Torrent/DHT em Rust (MVP)"
 # 3.0+ traz curve25519-dalek 5.1 (RUSTSEC-2026-0620: backend AVX-512 em 1.1.0–5.0.0).
 ed25519-dalek = { version = "3.0", features = ["rand_core"] }
 rand = "0.10"
+ring = "0.17"
 sha2 = "0.10"
 md-5 = "0.10"          # Para validação do arquivo .binary (md5sum)
 data-encoding = "2.5"  # Base32 para endereço estilo .onion
@@ -32,6 +33,9 @@ libp2p = { version = "0.57", optional = true, features = ["tokio", "kad", "gossi
 tokio = { version = "1.37", features = ["full"] }
 anyhow = "1.0"
 fs2 = "0.4"
+cap-std = "4"
+cap-fs-ext = "4"
+tempfile = "3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-pki-types = { version = "1.16", features = ["std"] }

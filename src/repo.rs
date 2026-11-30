@@ -4,6 +4,7 @@ use md5::Md5;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
 
 pub const MAX_COMMIT_SIZE_BYTES: usize = crate::config::MAX_COMMIT_SIZE_BYTES; // 512 KB exatos
@@ -72,6 +73,7 @@ fn is_hex64(value: &str) -> bool {
 }
 
 /// Formato do `pr_id`: os 16 primeiros hex do hash do fork.
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
 pub(crate) fn is_pr_id(value: &str) -> bool {
     value.len() == 16 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -257,18 +259,7 @@ impl Commit {
 
 /// Valida o MD5 de um arquivo baixado contra a entrada do manifesto `.binary`.
 pub fn verify_md5(content: &[u8], expected_hex: &str) -> anyhow::Result<()> {
-    let mut hasher = Md5::new();
-    hasher.update(content);
-    let actual = hex::encode(hasher.finalize());
-
-    if !actual.eq_ignore_ascii_case(expected_hex) {
-        anyhow::bail!(
-            "MD5 não confere! esperado='{}', obtido='{}'. Não execute o arquivo.",
-            expected_hex,
-            actual
-        );
-    }
-    Ok(())
+    verify_digest("MD5", &compute_md5_hex(content), expected_hex)
 }
 
 /// MD5 (hex, lowercase) do conteúdo — usado pelo `add-binary`.
@@ -284,14 +275,10 @@ pub fn compute_sha256_hex(content: &[u8]) -> String {
     hex::encode(digest)
 }
 
-/// Valida o SHA-256 de um arquivo baixado (preferido quando presente).
-pub fn verify_sha256(content: &[u8], expected_hex: &str) -> anyhow::Result<()> {
-    let actual = compute_sha256_hex(content);
+fn verify_digest(algorithm: &str, actual: &str, expected_hex: &str) -> anyhow::Result<()> {
     if !actual.eq_ignore_ascii_case(expected_hex) {
         anyhow::bail!(
-            "SHA-256 não confere! esperado='{}', obtido='{}'. Não execute o arquivo.",
-            expected_hex,
-            actual
+            "{algorithm} não confere! esperado='{expected_hex}', obtido='{actual}'. Não execute o arquivo."
         );
     }
     Ok(())
@@ -305,6 +292,27 @@ pub fn magnet_from_infohash(infohash: &str) -> anyhow::Result<String> {
         "torrent_infohash deve ter 40 caracteres hexadecimais"
     );
     Ok(format!("magnet:?xt=urn:btih:{infohash}"))
+}
+
+pub fn verify_binary(mut file: impl Read, expected: &BinaryManifestEntry) -> anyhow::Result<()> {
+    let mut md5 = Md5::new();
+    let mut sha256 = Sha256::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        md5.update(&buffer[..count]);
+        if expected.sha256_hash.is_some() {
+            sha256.update(&buffer[..count]);
+        }
+    }
+    verify_digest("MD5", &hex::encode(md5.finalize()), &expected.md5_hash)?;
+    if let Some(hash) = &expected.sha256_hash {
+        verify_digest("SHA-256", &hex::encode(sha256.finalize()), hash)?;
+    }
+    Ok(())
 }
 
 /// Varre o diretório recursivamente e coleta todos os arquivos de texto puro.
@@ -404,8 +412,8 @@ fn walk_tree(
             .replace('\\', "/");
         let file_type = entry.file_type()?;
 
-        // Não siga symlinks: podem apontar para fora da raiz ou formar ciclos.
-        if file_type.is_symlink() {
+        // Nunca siga symlinks nem tipos especiais: podem apontar para fora da raiz.
+        if file_type.is_symlink() || !(file_type.is_dir() || file_type.is_file()) {
             continue;
         }
 
@@ -688,7 +696,13 @@ mod tests {
 
         let sha = compute_sha256_hex(content);
         assert_eq!(sha.len(), 64);
-        assert!(verify_sha256(content, &sha).is_ok());
-        assert!(verify_sha256(content, "00".repeat(32).as_str()).is_err());
+        let mut binary = BinaryManifestEntry {
+            md5_hash: md5,
+            sha256_hash: Some(sha),
+            ..BinaryManifestEntry::default()
+        };
+        assert!(verify_binary(&content[..], &binary).is_ok());
+        binary.sha256_hash = Some("00".repeat(32));
+        assert!(verify_binary(&content[..], &binary).is_err());
     }
 }

@@ -57,8 +57,7 @@ impl RepoIdentity {
         }
     }
 
-    /// Cria uma identidade a partir de uma seed determinística (para testes).
-    #[cfg(test)]
+    /// Cria uma identidade a partir de uma seed de assinatura de 32 bytes.
     pub fn from_seed(seed: [u8; 32], alias: Option<String>) -> Self {
         let signing_key = SigningKey::from_bytes(&seed);
         let verifying_key = signing_key.verifying_key();

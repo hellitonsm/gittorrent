@@ -23,6 +23,46 @@ cargo test --features network   # inclui testes de rede em loopback
 
 O binário fica em `target/debug/git_torrent`.
 
+## Interface gráfica em Go
+
+A janela nativa usa Go/Fyne, com tema escuro, barra lateral, tabela de repositórios,
+histórico de commits e abas de arquivos e atividade. O backend Rust assina as
+operações e protege a chave principal local.
+
+Requisitos de compilação da GUI: Go 1.22+, compilador C e bibliotecas de desenvolvimento
+OpenGL/X11. Em Ubuntu/Mint, instale `build-essential libgl1-mesa-dev xorg-dev`.
+
+Na raiz do projeto:
+
+```bash
+cargo build --features network
+go -C gui-go build -o ../target/debug/gittorrent-gui .
+./target/debug/git_torrent gui
+```
+
+Também é possível abrir `./target/debug/gittorrent-gui` diretamente. A opção
+`--backend /caminho/git_torrent` seleciona um backend específico. Para distribuir,
+coloque os dois executáveis na mesma pasta.
+
+A tabela mostra os repositórios locais, seus HEADs, arquivos e últimos commits.
+**Semear** inicia o daemon no projeto selecionado e **Parar nó** encerra esse processo.
+A aba **Atividade** registra os retornos do backend, incluindo falhas de publicação.
+As métricas de peers, velocidade e geolocalização dependem de telemetria adicional
+do backend. A janela mostra o estado do processo do nó DHT.
+
+No primeiro acesso, **Criar chave e continuar** salva a chave principal em
+`~/.p2pgit/desktop/profile.json`. A opção de senha vem marcada. Quando habilitada,
+o perfil usa PBKDF2-HMAC-SHA-256 (600.000 iterações, salt aleatório) e AES-256-GCM.
+A senha vale para a sessão até **Bloquear** ou fechar a janela. Sem senha, o perfil
+fica protegido pelas permissões de arquivo do sistema. Guarde uma cópia do perfil,
+da senha e da pasta `.p2pgit` de cada projeto para restaurar as chaves de assinatura.
+Repositórios já criados pela CLI continuam usando suas chaves originais.
+
+1. Em **Novo repositório**, escolha a pasta pai e dê um nome ao projeto. Cada repositório recebe seu próprio endereço.
+2. Edite os arquivos na pasta criada, informe a mensagem e clique em **Fazer commit** para assinar o estado atual.
+3. Em **Fazer fork**, escolha um repositório local com commit, um arquivo de commit assinado ou, na versão com rede, um endereço P2P. O fork parte do snapshot verificado e conserva esse commit como base.
+4. Faça um commit no fork. **Criar pull request** já traz o endereço da origem e permite escolher onde salvar o PR assinado. Na versão local, entregue esse JSON ao mantenedor para uso com `approve-pr`. Na versão com rede, a janela também mostra o resultado da tentativa de publicação.
+
 ## Comandos
 
 | Comando | Descrição |
@@ -120,6 +160,9 @@ o nome. A chave de recuperação não restaura commits nem a chave privada onlin
 substitui `.p2pgit/identity.json`; restaure os dados do repositório por backup.
 Em TTY, a operação exige digitar `RECOVER <nome-qualificado>`; em modo não
 interativo passe `--yes` para confirmar explicitamente.
+Se a operação for interrompida, repita o mesmo comando para retomá-la com a
+identidade guardada em `.p2pgit/recovery.pending.json`. Esse arquivo guarda a
+nova chave online com permissões restritas até a conclusão da recuperação.
 
 Para instalações existentes, associe a chave com
 `p2pgit server set-recovery-key ...`; esta operação exige uma assinatura válida

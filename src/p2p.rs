@@ -455,11 +455,10 @@ impl P2pNode {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match tokio::time::timeout(remaining, self.events.recv()).await {
                 Err(_) => {
-                    eprintln!(
-                        "[DHT] registro '{}' gravado no store local; sem resposta de peers para propagar",
+                    bail!(
+                        "[DHT] registro '{}' armazenado localmente; propagação não confirmada",
                         key
                     );
-                    return Ok(());
                 }
                 Ok(None) => bail!("swarm encerrado"),
                 Ok(Some(SwarmEvent::Behaviour(BehaviourEvent::Kademlia(
@@ -467,11 +466,11 @@ impl P2pNode {
                 )))) if id == qid => match result {
                     kad::QueryResult::PutRecord(Ok(_)) => return Ok(()),
                     kad::QueryResult::PutRecord(Err(e)) => {
-                        eprintln!(
-                            "[DHT] registro '{}' no store local; propagação falhou: {}",
-                            key, e
+                        bail!(
+                            "[DHT] registro '{}' armazenado localmente; propagação falhou: {}",
+                            key,
+                            e
                         );
-                        return Ok(());
                     }
                     _ => continue,
                 },
@@ -1102,7 +1101,7 @@ fn load_local_identity(path: &std::path::Path) -> anyhow::Result<Option<RepoIden
         return Ok(None);
     }
 
-    let identity: RepoIdentity = crate::fsutil::read_private_json(path)?;
+    let identity = crate::profile::read_signer(path)?;
     crate::naming::validate_secret_identity(&identity)?;
     Ok(Some(identity))
 }
@@ -1154,9 +1153,13 @@ where
         }
     }
 
+    let mut published_head = None;
     if let Some(identity) = &local_identity {
         match seed_local_repo_with_identity(&mut node, identity).await {
-            Ok(n) if n > 0 => println!("{} registro(s) semeado(s) na DHT.", n),
+            Ok(n) if n > 0 => {
+                println!("{} registro(s) semeado(s) na DHT.", n);
+                published_head = std::fs::read_to_string(".p2pgit/HEAD").ok();
+            }
             Ok(_) => println!("Nada para semear (repo não inicializado ou sem commits/aliases)."),
             Err(e) => eprintln!("[seed] {}", e),
         }
@@ -1179,10 +1182,27 @@ where
     }
 
     println!("Nó DHT iniciado. Aguardando conexões...");
+    let mut refresh = tokio::time::interval(Duration::from_secs(15));
+    refresh.tick().await;
     tokio::pin!(shutdown);
     loop {
         let event = tokio::select! {
             _ = &mut shutdown => break,
+            _ = refresh.tick() => {
+                if let Some(identity) = &local_identity {
+                    let head = std::fs::read_to_string(".p2pgit/HEAD").ok();
+                    if head.is_some() && head != published_head {
+                        match seed_local_repo_with_identity(&mut node, identity).await {
+                            Ok(_) => {
+                                published_head = head;
+                                println!("[DHT] novo HEAD publicado");
+                            }
+                            Err(error) => eprintln!("[DHT] publicação pendente: {error:#}"),
+                        }
+                    }
+                }
+                continue;
+            }
             event = node.next_event() => match event {
                 Some(event) => event,
                 None => break,

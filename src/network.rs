@@ -3,7 +3,6 @@ use crate::repo::Commit;
 use crate::sanitizer::{inspect_file_content, ContentStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -161,6 +160,12 @@ pub fn client_download_guard_at(
     policy: GuardPolicy,
     base: &Path,
 ) -> anyhow::Result<()> {
+    validate_commit_content(commit, policy)?;
+    let root = crate::worktree::open_existing_root(base)?;
+    validate_existing_binaries(commit, root.as_ref())
+}
+
+fn validate_commit_content(commit: &Commit, policy: GuardPolicy) -> anyhow::Result<()> {
     // 1. Verifica assinatura criptográfica do commit.
     if !commit.is_signature_valid() {
         anyhow::bail!(
@@ -173,6 +178,8 @@ pub fn client_download_guard_at(
     if total_size > crate::repo::MAX_COMMIT_SIZE_BYTES {
         anyhow::bail!("BLOQUEADO PELO CLIENTE: Commit remoto excede 512 KB.");
     }
+
+    crate::worktree::validate_commit_paths(commit)?;
 
     // 3. Inspeciona cada arquivo baixado contra binários ocultos ou Base64.
     for (path, content) in &commit.files {
@@ -208,30 +215,7 @@ pub fn client_download_guard_at(
         }
     }
 
-    // 4. Binários externos: verificados quando presentes; ausentes → aviso
-    //    com instrução para rodar `p2pgit fetch-binaries`.
-    for bin in &commit.external_binaries {
-        crate::safe_path::validate_relative_path(&bin.file_path)?;
-        let bin_path = crate::safe_path::safe_join(&base.join("binaries"), &bin.file_path)?;
-        if !bin_path.exists() {
-            println!(
-                "\n[AVISO] Binário '{}' ainda não baixado (esperado MD5 {}).",
-                bin.file_path, bin.md5_hash
-            );
-            println!(
-                "        Rode 'p2pgit fetch-binaries' para obtê-lo da rede BitTorrent e depois 'p2pgit check-binary <arquivo> {}'.",
-                bin.md5_hash
-            );
-            continue;
-        }
-        let content = fs::read(&bin_path)?;
-        crate::repo::verify_md5(&content, &bin.md5_hash)?;
-        if let Some(sha) = &bin.sha256_hash {
-            crate::repo::verify_sha256(&content, sha)?;
-        }
-    }
-
-    // 5. Informa sobre repositórios essenciais vinculados.
+    // 4. Informa sobre repositórios essenciais vinculados.
     if !commit.linked_repos.is_empty() {
         println!("\n[INFO] Repositórios essenciais vinculados:");
         for dep in &commit.linked_repos {
@@ -244,6 +228,30 @@ pub fn client_download_guard_at(
         }
     }
 
+    Ok(())
+}
+
+pub fn validate_existing_binaries(
+    commit: &Commit,
+    root: Option<&cap_std::fs::Dir>,
+) -> anyhow::Result<()> {
+    for bin in &commit.external_binaries {
+        crate::safe_path::validate_relative_path(&bin.file_path)?;
+        let path = Path::new("binaries").join(&bin.file_path);
+        let existing = match root {
+            Some(dir) => crate::worktree::read_existing_file(dir, &path)?,
+            None => None,
+        };
+        if let Some(file) = existing {
+            crate::repo::verify_binary(file, bin)?;
+        } else {
+            println!(
+                "\n[AVISO] Binário '{}' ainda não baixado (esperado MD5 {}).",
+                bin.file_path, bin.md5_hash
+            );
+            println!("        Rode 'p2pgit fetch-binaries' para obtê-lo da rede BitTorrent.");
+        }
+    }
     Ok(())
 }
 
@@ -409,7 +417,7 @@ pub fn validate_commit_record(
         }
     }
 
-    client_download_guard(&commit, policy)?;
+    validate_commit_content(&commit, policy)?;
     Ok(commit)
 }
 

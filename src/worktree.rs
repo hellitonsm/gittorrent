@@ -1,0 +1,319 @@
+//! Valida caminhos do protocolo e opera a partir de diretórios já abertos.
+
+use crate::repo::{BinaryManifestEntry, Commit};
+use anyhow::Context;
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, File, OpenOptions},
+};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+
+pub fn validate_relative_path(path: &str) -> anyhow::Result<()> {
+    for part in path.split('/') {
+        let lower = part.to_ascii_lowercase();
+        let stem = lower.split('.').next().unwrap_or_default().trim_end();
+        let reserved_device = matches!(stem, "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
+            || ["com", "lpt"].iter().any(|prefix| {
+                stem.strip_prefix(*prefix).is_some_and(|suffix| {
+                    matches!(suffix.as_bytes(), [b'1'..=b'9']) || matches!(suffix, "¹" | "²" | "³")
+                })
+            });
+        let dos_alias = cfg!(windows)
+            && stem.rsplit_once('~').is_some_and(|(_, suffix)| {
+                !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+            });
+        anyhow::ensure!(
+            !part.is_empty()
+                && !part.ends_with(['.', ' '])
+                && !part
+                    .chars()
+                    .any(|c| c.is_control() || r#"\:<>"|?*"#.contains(c))
+                && !matches!(lower.as_str(), ".p2pgit" | ".git")
+                && !reserved_device
+                && !dos_alias,
+            "caminho inválido no repositório: {path:?}"
+        );
+    }
+    Ok(())
+}
+
+pub fn validate_commit_paths(commit: &Commit) -> anyhow::Result<()> {
+    let files = validate_file_paths(commit.files.keys().map(String::as_str))?;
+    validate_binary_paths(&commit.external_binaries)?;
+    for dependency in &commit.linked_repos {
+        validate_relative_path(&dependency.mount_path)?;
+        let path = dependency.mount_path.to_lowercase();
+        anyhow::ensure!(
+            !files.contains(&path) && !parent_is_file(&path, &files),
+            "ponto de montagem conflita com arquivo: {:?}",
+            dependency.mount_path
+        );
+    }
+    Ok(())
+}
+
+pub fn validate_binary_paths(binaries: &[BinaryManifestEntry]) -> anyhow::Result<()> {
+    validate_file_paths(binaries.iter().map(|binary| binary.file_path.as_str()))?;
+    Ok(())
+}
+
+fn validate_file_paths<'a>(
+    paths: impl Iterator<Item = &'a str>,
+) -> anyhow::Result<BTreeSet<String>> {
+    let mut files = BTreeSet::new();
+    for path in paths {
+        validate_relative_path(path)?;
+        anyhow::ensure!(
+            files.insert(path.to_lowercase()),
+            "caminhos de arquivos em conflito: {path:?}"
+        );
+    }
+    for path in &files {
+        anyhow::ensure!(
+            !parent_is_file(path, &files),
+            "caminho de arquivo também usado como diretório: {path:?}"
+        );
+    }
+    Ok(files)
+}
+
+fn parent_is_file(path: &str, files: &BTreeSet<String>) -> bool {
+    path.match_indices('/')
+        .any(|(index, _)| files.contains(&path[..index]))
+}
+
+pub fn open_root(path: &Path) -> anyhow::Result<Dir> {
+    fs::create_dir_all(path)?;
+    open_existing_root(path)?.context("diretório de destino ausente")
+}
+
+pub fn open_existing_root(path: &Path) -> anyhow::Result<Option<Dir>> {
+    let path: PathBuf = path.components().collect();
+    let opening = if let Some(name) = path.file_name() {
+        let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+        Dir::open_ambient_dir(
+            parent.unwrap_or_else(|| Path::new(".")),
+            ambient_authority(),
+        )
+        .and_then(|parent| parent.open_dir_nofollow(name))
+    } else {
+        Dir::open_ambient_dir(&path, ambient_authority())
+    };
+    match opening {
+        Ok(dir) => Ok(Some(dir)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn subdirectory(root: &Dir, path: &Path, create: bool) -> anyhow::Result<Option<Dir>> {
+    let mut current = root.try_clone()?;
+    for name in path {
+        current = match current.open_dir_nofollow(name) {
+            Ok(next) => next,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok(None);
+                }
+                if let Err(error) = current.create_dir(name) {
+                    if error.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(error.into());
+                    }
+                }
+                current.open_dir_nofollow(name)?
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("diretório inválido: {path:?}"))
+            }
+        };
+    }
+    Ok(Some(current))
+}
+
+#[cfg(feature = "network")]
+pub fn open_mount(root: &Dir, path: &Path) -> anyhow::Result<Dir> {
+    subdirectory(root, path, true)?.context("ponto de montagem ausente")
+}
+
+pub fn preflight_commit(root: &Dir, commit: &Commit) -> anyhow::Result<()> {
+    validate_commit_paths(commit)?;
+    for path in commit.files.keys() {
+        preflight_file(root, Path::new(path))?;
+    }
+    Ok(())
+}
+
+pub fn preflight_file(root: &Dir, path: &Path) -> anyhow::Result<()> {
+    let (parent, name) = file_location(path)?;
+    if let Some(dir) = subdirectory(root, parent, false)? {
+        existing_file(&dir, name)?;
+    }
+    Ok(())
+}
+
+fn file_location(path: &Path) -> anyhow::Result<(&Path, &std::ffi::OsStr)> {
+    let parent = path.parent().context("arquivo sem diretório pai")?;
+    let name = path.file_name().context("caminho sem nome de arquivo")?;
+    Ok((parent, name))
+}
+
+fn existing_file(
+    dir: &Dir,
+    name: &std::ffi::OsStr,
+) -> anyhow::Result<Option<cap_std::fs::Metadata>> {
+    match dir.symlink_metadata(name) {
+        Ok(meta) => {
+            anyhow::ensure!(meta.is_file(), "destino não é um arquivo regular: {name:?}");
+            Ok(Some(meta))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn read_existing_file(root: &Dir, path: &Path) -> anyhow::Result<Option<File>> {
+    let (parent, name) = file_location(path)?;
+    let Some(dir) = subdirectory(root, parent, false)? else {
+        return Ok(None);
+    };
+    if existing_file(&dir, name)?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(dir.open_with(
+        name,
+        OpenOptions::new().read(true).follow(FollowSymlinks::No),
+    )?))
+}
+
+pub struct StagedFile {
+    dir: Dir,
+    temp_name: String,
+    name: std::ffi::OsString,
+}
+
+impl StagedFile {
+    pub fn publish(self) -> anyhow::Result<()> {
+        self.dir.rename(&self.temp_name, &self.dir, &self.name)?;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = self.dir.remove_file(&self.temp_name);
+    }
+}
+
+pub fn stage_file(root: &Dir, path: &Path, mut source: impl Read) -> anyhow::Result<StagedFile> {
+    let (parent, name) = file_location(path)?;
+    let dir = subdirectory(root, parent, true)?.context("diretório de destino ausente")?;
+    let previous = existing_file(&dir, name)?;
+    let temp_name = format!(".p2pgit-{:032x}.tmp", rand::random::<u128>());
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use cap_fs_ext::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut temp = dir.open_with(&temp_name, &options)?;
+    let result = (|| -> anyhow::Result<()> {
+        io::copy(&mut source, &mut temp)?;
+        if let Some(previous) = previous {
+            temp.set_permissions(previous.permissions())?;
+        }
+        temp.sync_all()?;
+        drop(temp);
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = dir.remove_file(&temp_name);
+    }
+    result.with_context(|| format!("não foi possível gravar {path:?}"))?;
+    Ok(StagedFile {
+        dir,
+        temp_name,
+        name: name.to_owned(),
+    })
+}
+
+pub fn write_file(root: &Dir, path: &Path, source: impl Read) -> anyhow::Result<()> {
+    stage_file(root, path, source)?.publish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_nonportable_and_metadata_paths() {
+        for path in [
+            "",
+            ".",
+            "..",
+            "src/../data",
+            "/file",
+            "C:/file",
+            "dir\\file",
+            "file:stream",
+            ".P2PGIT/HEAD",
+            "a/.git/config",
+            "a//b",
+            "aux.txt",
+        ] {
+            assert!(validate_relative_path(path).is_err(), "{path:?}");
+        }
+        assert!(validate_relative_path("src/parte 1/mod.rs").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_replacement_is_private_before_publication() {
+        use cap_std::fs::PermissionsExt;
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("secret"), b"old").unwrap();
+        fs::set_permissions(
+            directory.path().join("secret"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let root = open_root(directory.path()).unwrap();
+        let staged = stage_file(&root, Path::new("secret"), &b"new"[..]).unwrap();
+        let mode = staged
+            .dir
+            .metadata(&staged.temp_name)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0);
+        assert_eq!(fs::read(directory.path().join("secret")).unwrap(), b"old");
+        staged.publish().unwrap();
+        assert_eq!(fs::read(directory.path().join("secret")).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_directory_symlinks_and_does_not_overwrite_hardlinked_files() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("file");
+        fs::write(&outside_file, "original").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("link")).unwrap();
+        fs::hard_link(&outside_file, root.path().join("hardlink")).unwrap();
+
+        let dir = open_root(root.path()).unwrap();
+        assert!(open_root(&root.path().join("link")).is_err());
+        assert!(preflight_file(&dir, Path::new("link/file")).is_err());
+        assert!(write_file(&dir, Path::new("link/file"), &b"new"[..]).is_err());
+        write_file(&dir, Path::new("hardlink"), &b"new"[..]).unwrap();
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "original");
+        assert_eq!(dir.read_to_string("hardlink").unwrap(), "new");
+    }
+}
