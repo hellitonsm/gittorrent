@@ -1,6 +1,6 @@
 use std::path::Path;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum ContentStatus {
     CleanText,
     BinaryDetected(String),
@@ -11,7 +11,7 @@ pub enum ContentStatus {
 pub fn inspect_file_content(path: &Path, content: &[u8]) -> ContentStatus {
     // 1. Detecção de Null Bytes (indicador clássico de arquivo binário).
     if content.contains(&0x00) {
-        return ContentStatus::BinaryDetected(format!("Byte nulo (0x00) detectado em {:?}", path));
+        return ContentStatus::BinaryDetected(format!("Byte nulo (0x00) detectado em {path:?}"));
     }
 
     // 2. Validação estrita UTF-8 (código puro deve ser texto válido).
@@ -19,8 +19,7 @@ pub fn inspect_file_content(path: &Path, content: &[u8]) -> ContentStatus {
         Ok(t) => t,
         Err(_) => {
             return ContentStatus::BinaryDetected(format!(
-                "Codificação não-UTF8 detectada em {:?}",
-                path
+                "Codificação não-UTF8 detectada em {path:?}"
             ));
         }
     };
@@ -36,16 +35,14 @@ pub fn inspect_file_content(path: &Path, content: &[u8]) -> ContentStatus {
             > crate::config::CONTROL_CHAR_THRESHOLD
     {
         return ContentStatus::BinaryDetected(format!(
-            "Alta densidade de caracteres de controle em {:?}",
-            path
+            "Alta densidade de caracteres de controle em {path:?}"
         ));
     }
 
     // 4. Heurística Anti-Base64 (detecta blocos longos contínuos sem espaços).
     if detect_embedded_base64(text) {
         return ContentStatus::Base64PayloadDetected(format!(
-            "Possível payload Base64 embutido detectado em {:?}",
-            path
+            "Possível payload Base64 embutido detectado em {path:?}"
         ));
     }
 
@@ -118,7 +115,7 @@ mod tests {
         // Base64 sem padding: bloco contínuo de 210 chars com maiúsculas,
         // minúsculas e dígitos (o padding '=' quebraria o bloco em pedaços).
         let payload = "Ab3".repeat(70);
-        let line = format!("const img = \"{}\";", payload);
+        let line = format!("const img = \"{payload}\";");
         assert!(matches!(
             inspect_file_content(Path::new("x.js"), line.as_bytes()),
             ContentStatus::Base64PayloadDetected(_)

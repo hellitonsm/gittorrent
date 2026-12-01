@@ -13,7 +13,7 @@ correções aplicadas e limites de confiança.
 
 ## Requisitos
 
-- Rust 1.75+ (testado com 1.95)
+- Rust 1.85+ (testado com 1.95; `rust-version` declara o MSRV)
 - O transporte DHT real é opcional (feature `network`)
 
 ## Build
@@ -21,11 +21,26 @@ correções aplicadas e limites de confiança.
 ```bash
 cargo build                     # MVP local (rápido)
 cargo build --features network  # inclui nó Kademlia/Gossipsub/Identify real
-cargo test                      # testes unitários
+cargo test --all-targets        # testes unitários e integração
 cargo test --features network   # inclui testes de rede em loopback
+cargo test --all-features       # inclui todos os recursos
+cargo clippy --all-targets --all-features
 ```
 
-O binário fica em `target/debug/git_torrent`.
+O binário canônico fica em `target/debug/git_torrent`; `p2pgit` é um alias com o mesmo CLI.
+
+## Interface web com Bun
+
+A versão web em [`gui-web`](gui-web/README.md) usa **Bun + TypeScript, HTML e CSS**, com aparência inspirada em plataformas Git para a web. Reutiliza a CLI Rust para identidade, repositórios, commits assinados, forks, PRs e execução do nó DHT. Inclui navegação de arquivos, prévia de README, histórico e atividade.
+
+```bash
+cargo build --features network
+cd gui-web
+bun install
+bun run dev
+```
+
+Abra **http://127.0.0.1:4318**. O servidor executa localmente e usa o mesmo perfil da GUI Go. Consulte o [guia da interface web](gui-web/README.md) para opções, testes e detalhes de armazenamento.
 
 ## Interface gráfica em Go
 
@@ -111,9 +126,9 @@ precisam de backup separado.
 | `p2pgit status` | Mostra endereço, chave pública, HEAD e aliases. |
 | `p2pgit verify <endereço\|commit.json\|bundle.json\|pasta> [--owner <endereço>] [--chain]` | Verifica o signatário esperado e, com `--chain` ou uma pasta, todo o grafo de origem. Um JSON de commit isolado continua permitindo verificar apenas o snapshot. |
 | `p2pgit export --out <bundle.json>` | Exporta HEAD e ancestrais assinados, sem chaves privadas, para verificar/clonar/criar forks em outra máquina; não substitui um destino existente. |
-| `p2pgit check-binary <arquivo> <md5>` | Valida o MD5 de um binário baixado contra o manifesto `.binary`. |
+| `p2pgit check-binary <arquivo> <md5> [--expected-sha256 <64hex>]` | Valida o MD5 e, quando informado, SHA-256 de um binário baixado contra o manifesto `.binary`. |
 | `p2pgit add-binary <arquivo> [--description ...] [--torrent-infohash <40hex>]` | Registra o binário no manifesto `.binary` com MD5 **e SHA-256** calculados (o binário sai do commit de código puro). |
-| `p2pgit fetch-binaries [--out-dir binaries]` | Baixa via magnet (`aria2c`) os binários com `torrent_infohash` e valida MD5/SHA-256; grava o resultado em `.p2pgit/binaries.lock`. |
+| `p2pgit fetch-binaries [--out-dir binaries]` | Baixa via magnet (`aria2c`) os binários com `torrent_infohash` e valida MD5/SHA-256; grava `.p2pgit/binaries.lock`, retorna erro se `failed` e, com `--strict`, também se `skipped`. |
 | `p2pgit add-dep <endereço-ou-alias> --mount deps/crypto [--pin <hash>] [--name <nome>] [--bootstrap <addr>...] [--relay <multiaddr>...]` | Registra uma dependência em `.p2pdeps` fixada por hash (sem `--pin`, resolve o HEAD atual do alvo na DHT). |
 | `p2pgit daemon [--bootstrap <peer/multiaddr>...] [--relay <relay/multiaddr>...]` | **(feature `network`)** Inicia o nó DHT, semeia o repositório local (HEAD + histórico + aliases) e anuncia novos HEADs via gossipsub. Bootstrap padrão: `~/.p2pgit/bootstrap.txt`; relays são sempre configurados explicitamente. |
 
@@ -483,9 +498,9 @@ src/
 - Bootstrap padrão lido de `~/.p2pgit/bootstrap.txt` (um multiaddr por linha) ou da flag `--bootstrap`.
 - PRs são assinados pela chave do fork (`PullRequest::create`) e `approve-pr` valida assinatura, destinatário e correspondência autor-do-PR ↔ autor-do-commit antes de aceitar.
 - O hash do commit é canônico (JSON serializado com vetores ordenados, sem assinatura) e cobre todos os campos, inclusive `mount_path` e `torrent_infohash`.
-- A busca de binários por `infohash` em trackers/DHT BitTorrent e a verificação automática pós-download ainda são responsabilidade do cliente/usuário (use `check-binary`).
+- `fetch-binaries` valida MD5/SHA-256 após o download e retorna erro em falhas; `check-binary` pode revalidar um arquivo. A disponibilidade do torrent no BitTorrent continua dependente da rede.
 - O merge assina o snapshot com dois pais: HEAD anterior e commit proposto. A cadeia recebida é persistida antes de publicar o novo HEAD.
-- **Binários via BitTorrent — Fase 2 concluída:** `add-binary` grava MD5 + SHA-256 + infohash no `.binary`; `fetch-binaries` baixa via magnet (`aria2c`) e valida a integridade; o guard do clone verifica `binaries/<file_path>` (ausente → aviso, divergente → bloqueio).
+- **Binários via BitTorrent — Fase 2 concluída:** `add-binary` grava MD5 + SHA-256 + infohash no `.binary`; `fetch-binaries` baixa via magnet (`aria2c`) e valida a integridade; o guard do clone verifica `binaries/<file_path>` (ausente → aviso, divergente → bloqueio); `fetch-binaries` grava `binaries.lock` e retorna erro se `failed`.
 - **Dependências `.p2pdeps` — Fase 3 concluída:** `add-dep` fixa um commit por hash (ou resolve o HEAD na DHT); o clone monta cada dependência em `<mount_path>` com recursão (`--depth`) e detecção de ciclo, registrando tudo em `.p2pgit/deps.lock`.
 - **PRs pela rede:** PRs v2 carregam assinaturas e ancestralidade e são publicados em registro DHT e tópico `p2pgit/pr/<alvo>/v2`. Inbox e listagem validam toda a prova. O índice compartilhado ainda usa união com retry, sem garantia transacional de descoberta sob concorrência; assinaturas não garantem disponibilidade.
 - **Traversal NAT — Fase 3 concluída:** AutoNAT, cliente relay Circuit Relay v2 e DCUtR são opcionais na feature `network`; `--relay` aceita somente multiaddrs TCP com PeerId validável, sem relay público embutido. Os listeners diretos continuam disponíveis e endereços de circuito só entram na lista após confirmação do libp2p. Não há integração de relay-server fornecida pelo projeto nem validação de NAT real entre redes. Consulte `docs/GUIA-IMPLEMENTACAO.md`.

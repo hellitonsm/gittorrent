@@ -14,6 +14,10 @@ use zeroize::{Zeroize, Zeroizing};
 
 const AAD: &[u8] = b"p2pgit desktop profile v1";
 const ROUNDS: u32 = 600_000;
+const ROUNDS_NONZERO: NonZeroU32 = match NonZeroU32::new(ROUNDS) {
+    Some(value) => value,
+    None => panic!("ROUNDS must be nonzero"),
+};
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "format")]
@@ -29,7 +33,10 @@ enum Vault {
 }
 
 fn profile_path() -> anyhow::Result<PathBuf> {
-    let home = std::env::home_dir().context("Diretório pessoal indisponível")?;
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .context("Diretório pessoal indisponível")?;
     Ok(home.join(".p2pgit/desktop/profile.json"))
 }
 
@@ -61,7 +68,7 @@ fn cipher(password: &[u8], salt: &[u8; 16]) -> anyhow::Result<aead::LessSafeKey>
     let mut key = Zeroizing::new([0u8; 32]);
     pbkdf2::derive(
         pbkdf2::PBKDF2_HMAC_SHA256,
-        NonZeroU32::new(ROUNDS).unwrap(),
+        ROUNDS_NONZERO,
         salt,
         password,
         key.as_mut(),
@@ -288,7 +295,9 @@ impl RepositoryKey {
         mac.update(b"p2pgit repository signing seed v1\0");
         mac.update(id);
         let tag = mac.sign();
-        RepoIdentity::from_seed(tag.as_ref().try_into().unwrap(), None)
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(tag.as_ref());
+        RepoIdentity::from_seed(seed, None)
     }
 
     pub fn new_with_signer() -> anyhow::Result<(Self, RepoIdentity)> {
@@ -326,6 +335,9 @@ pub fn read_signer(path: &Path) -> anyhow::Result<RepoIdentity> {
     }
     match fsutil::read_private_json(path)? {
         Stored::Managed(key) => key.signer(),
-        Stored::Legacy(identity) => Ok(identity),
+        Stored::Legacy(identity) => {
+            crate::naming::validate_secret_identity(&identity)?;
+            Ok(identity)
+        }
     }
 }

@@ -7,8 +7,9 @@ comandos. A compilação padrão mantém a rede P2P opcional:
 ```bash
 cargo build
 cargo build --features network
-cargo test
+cargo test --all-targets
 cargo test --features network
+cargo test --all-features --all-targets
 ```
 
 ## Estado do MVP

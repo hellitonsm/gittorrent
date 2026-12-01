@@ -45,6 +45,9 @@ pub fn validate_relative_path(relative: &str) -> anyhow::Result<()> {
     }
 
     for segment in relative.split('/') {
+        if segment.is_empty() {
+            anyhow::bail!("componente vazio não é permitido: {relative:?}");
+        }
         if segment == "." || segment == ".." {
             anyhow::bail!("componente '.'/'..' não é permitido: {relative:?}");
         }

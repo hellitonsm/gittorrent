@@ -16,7 +16,7 @@ const IGNORE_FILE: &str = ".p2pgitignore";
 const SKIP_DIRS: [&str; 4] = [".p2pgit", ".git", "target", "node_modules"];
 
 /// Entrada do arquivo `.binary`.
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct BinaryManifestEntry {
     pub file_path: String,
@@ -28,14 +28,83 @@ pub struct BinaryManifestEntry {
     pub description: String,
 }
 
+pub const MAX_BINARY_DESCRIPTION_BYTES: usize = 4096;
+
+impl BinaryManifestEntry {
+    /// Validação semântica independente de serde; é chamada antes de assinar/protocolo.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        crate::safe_path::validate_relative_path(&self.file_path)
+            .map_err(|e| anyhow::anyhow!("file_path inseguro em .binary: {e}"))?;
+        anyhow::ensure!(
+            self.md5_hash.len() == 32 && self.md5_hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "md5_hash deve ter 32 caracteres hexadecimais"
+        );
+        if let Some(sha256) = &self.sha256_hash {
+            anyhow::ensure!(
+                sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+                "sha256_hash deve ter 64 caracteres hexadecimais"
+            );
+        }
+        if let Some(infohash) = &self.torrent_infohash {
+            anyhow::ensure!(
+                infohash.len() == 40 && infohash.bytes().all(|b| b.is_ascii_hexdigit()),
+                "torrent_infohash deve ter 40 caracteres hexadecimais"
+            );
+        }
+        anyhow::ensure!(
+            self.description.len() <= MAX_BINARY_DESCRIPTION_BYTES,
+            "description excede {MAX_BINARY_DESCRIPTION_BYTES} bytes"
+        );
+        Ok(())
+    }
+}
+
 /// Repositórios essenciais linkados (Submódulos P2P).
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LinkedRepository {
     pub name: String,
     pub target_address_or_alias: String, // Endereço .p2pgit ou alias
     pub pinned_commit_hash: String,
     pub mount_path: String,
+}
+
+pub const MAX_DEPENDENCY_NAME_BYTES: usize = 128;
+
+impl LinkedRepository {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.name.is_empty() && self.name.len() <= MAX_DEPENDENCY_NAME_BYTES,
+            "name inválido em .p2pdeps"
+        );
+        anyhow::ensure!(
+            self.name.trim() == self.name
+                && !self
+                    .name
+                    .chars()
+                    .any(|c| c.is_control() || c == '/' || c == '\\' || c == '\0')
+                && self.name != "."
+                && self.name != "..",
+            "name inseguro em .p2pdeps: {:?}",
+            self.name
+        );
+        anyhow::ensure!(
+            !self.target_address_or_alias.is_empty()
+                && self.target_address_or_alias.trim() == self.target_address_or_alias
+                && !self
+                    .target_address_or_alias
+                    .chars()
+                    .any(|c| c.is_control() || c == '\0'),
+            "target_address_or_alias inválido em .p2pdeps"
+        );
+        anyhow::ensure!(
+            crate::provenance::valid_hash(&self.pinned_commit_hash),
+            "pinned_commit_hash deve ter 64 hex minúsculo em .p2pdeps"
+        );
+        crate::safe_path::validate_relative_path(&self.mount_path)
+            .map_err(|e| anyhow::anyhow!("mount_path inseguro em .p2pdeps: {e}"))?;
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -45,7 +114,7 @@ pub struct Commit {
     pub author_pubkey: String,
     pub timestamp: u64,
     pub message: String,
-    /// Mapa de caminho_arquivo -> conteúdo em texto puro.
+    /// Mapa de `caminho_arquivo` -> conteúdo em texto puro.
     /// `BTreeMap` garante ordem determinística (hash canônico).
     pub files: BTreeMap<String, String>,
     /// Lista de binários externos referenciados via MD5/Torrent.
@@ -75,22 +144,17 @@ pub struct PullRequest {
     pub proposed_commit: Commit,
     #[serde(default)]
     pub protocol_version: u8,
-    /// Complete signed graph, excluding proposed_commit itself.
+    /// Complete signed graph, excluding `proposed_commit` itself.
     #[serde(default)]
     pub ancestry: Vec<Commit>,
     /// Ed25519 do autor do fork sobre o payload canônico do PR.
     pub signature: String,
 }
 
-#[allow(dead_code)]
-fn is_hex64(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// Formato do `pr_id`: os 16 primeiros hex do hash do fork.
+/// Formato do `pr_id`: hash completo SHA-256 do commit proposto, em hex minúsculo.
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
-pub(crate) fn is_pr_id(value: &str) -> bool {
-    value.len() == 16 && value.bytes().all(|b| b.is_ascii_hexdigit())
+pub fn is_pr_id(value: &str) -> bool {
+    crate::provenance::valid_hash(value)
 }
 
 impl PullRequest {
@@ -111,6 +175,7 @@ impl PullRequest {
         base_commit_hash: Option<String>,
         ancestry: Vec<Commit>,
     ) -> anyhow::Result<Self> {
+        let target_address = crate::identity::RepoIdentity::canonical_address(&target_address)?;
         let mut pr = Self {
             pr_id: fork_head_hash.clone(),
             target_repo_address: target_address,
@@ -141,6 +206,11 @@ impl PullRequest {
             "PR excede 8 MiB"
         );
         let target = crate::provenance::address_key(&self.target_repo_address)?;
+        anyhow::ensure!(
+            crate::identity::RepoIdentity::canonical_address(&self.target_repo_address)?
+                == self.target_repo_address,
+            "endereço de destino não está em forma canônica"
+        );
         anyhow::ensure!(
             target != self.fork_author_pubkey,
             "PR deve vir de uma identidade de fork distinta"
@@ -218,10 +288,7 @@ impl Commit {
 
             // 1. Verifica limite de 512 KB.
             if total_size > MAX_COMMIT_SIZE_BYTES {
-                anyhow::bail!(
-                    "Commit excedeu o limite máximo de 512 KB ({} bytes).",
-                    total_size
-                );
+                anyhow::bail!("Commit excedeu o limite máximo de 512 KB ({total_size} bytes).");
             }
 
             // 2. Bloqueia binários e Base64 no upload.
@@ -229,28 +296,46 @@ impl Commit {
                 ContentStatus::CleanText => {}
                 ContentStatus::BinaryDetected(reason) => {
                     anyhow::bail!(
-                        "BLOQUEADO: Arquivo binário não permitido no código puro ({}). Adicione-o ao arquivo '.binary' com seu MD5.",
-                        reason
+                        "BLOQUEADO: Arquivo binário não permitido no código puro ({reason}). Adicione-o ao arquivo '.binary' com seu MD5."
                     );
                 }
                 ContentStatus::Base64PayloadDetected(reason) => {
                     if !force_allow_suspicious {
                         anyhow::bail!(
-                            "BLOQUEADO: Possível Base64 detectado ({}). Use '--force-text' apenas se for código legítimo.",
-                            reason
+                            "BLOQUEADO: Possível Base64 detectado ({reason}). Use '--force-text' apenas se for código legítimo."
                         );
                     }
                 }
             }
         }
 
-        for bin in &external_binaries {
-            crate::safe_path::validate_relative_path(&bin.file_path)
-                .map_err(|e| anyhow::anyhow!("file_path inseguro em .binary: {e}"))?;
+        {
+            let mut seen = std::collections::BTreeSet::new();
+            for bin in &external_binaries {
+                bin.validate()?;
+                anyhow::ensure!(
+                    seen.insert(bin.file_path.to_lowercase()),
+                    "entrada duplicada em .binary: {}",
+                    bin.file_path
+                );
+            }
         }
-        for dep in &linked_repos {
-            crate::safe_path::validate_relative_path(&dep.mount_path)
-                .map_err(|e| anyhow::anyhow!("mount_path inseguro em .p2pdeps: {e}"))?;
+        {
+            let mut seen_names = std::collections::BTreeSet::new();
+            let mut seen_mounts = std::collections::BTreeSet::new();
+            for dep in &linked_repos {
+                dep.validate()?;
+                anyhow::ensure!(
+                    seen_names.insert(dep.name.to_lowercase()),
+                    "name duplicado em .p2pdeps: {}",
+                    dep.name
+                );
+                anyhow::ensure!(
+                    seen_mounts.insert(dep.mount_path.to_lowercase()),
+                    "mount_path duplicado em .p2pdeps: {}",
+                    dep.mount_path
+                );
+            }
         }
 
         let mut commit = Self {
@@ -382,17 +467,21 @@ fn verify_digest(algorithm: &str, actual: &str, expected_hex: &str) -> anyhow::R
     Ok(())
 }
 
-/// Magnet URI BitTorrent a partir de um infohash v1 (`urn:btih:<40-hex>`).
+/// Magnet URI `BitTorrent` a partir de um infohash v1 (`urn:btih:<40-hex>`).
 /// Não inclui `dn`, evitando injeção de parâmetros no link.
 pub fn magnet_from_infohash(infohash: &str) -> anyhow::Result<String> {
     anyhow::ensure!(
         infohash.len() == 40 && infohash.bytes().all(|b| b.is_ascii_hexdigit()),
         "torrent_infohash deve ter 40 caracteres hexadecimais"
     );
-    Ok(format!("magnet:?xt=urn:btih:{infohash}"))
+    Ok(format!(
+        "magnet:?xt=urn:btih:{}",
+        infohash.to_ascii_lowercase()
+    ))
 }
 
 pub fn verify_binary(mut file: impl Read, expected: &BinaryManifestEntry) -> anyhow::Result<()> {
+    expected.validate()?;
     let mut md5 = Md5::new();
     let mut sha256 = Sha256::new();
     let mut buffer = [0; 8192];
@@ -530,7 +619,7 @@ fn walk_tree(
         {
             let bytes = std::fs::read(&path)?;
             let content = String::from_utf8(bytes).map_err(|_| {
-                anyhow::anyhow!("Arquivo '{}' é binário! Mova para o '.binary'.", rel)
+                anyhow::anyhow!("Arquivo '{rel}' é binário! Mova para o '.binary'.")
             })?;
             out.insert(rel, content);
         }
@@ -706,7 +795,7 @@ mod tests {
         let smuggle = PullRequest {
             fork_head_hash: head,
             proposed_commit: foreign,
-            ..pr.clone()
+            ..pr
         };
         assert!(!smuggle.is_valid());
     }
@@ -849,9 +938,11 @@ mod tests {
         let sha = compute_sha256_hex(content);
         assert_eq!(sha.len(), 64);
         let mut binary = BinaryManifestEntry {
+            file_path: "binaries/file.dat".into(),
             md5_hash: md5,
             sha256_hash: Some(sha),
-            ..BinaryManifestEntry::default()
+            torrent_infohash: None,
+            description: String::new(),
         };
         assert!(verify_binary(&content[..], &binary).is_ok());
         binary.sha256_hash = Some("00".repeat(32));

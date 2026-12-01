@@ -17,15 +17,43 @@ jobs:
         with:
           components: rustfmt, clippy
       - name: fmt
-        run: cargo fmt --check
+        run: cargo fmt --all --check
       - name: test
-        run: cargo test
+        run: cargo test --all-targets
+      - name: test (all features)
+        run: cargo test --all-features --all-targets
       - name: test (network)
         run: cargo test --features network
       - name: check (network)
         run: cargo check --features network --tests
       - name: clippy
-        run: cargo clippy --all-targets --features network
+        run: cargo clippy --all-targets --all-features
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: check (MSRV 1.85)
+        run: cargo check --all-targets --all-features
+
+  go-gui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - name: gofmt
+        working-directory: gui-go
+        run: test -z "$(gofmt -l .)"
+      - name: test
+        working-directory: gui-go
+        run: go test ./...
+      - name: vet
+        working-directory: gui-go
+        run: go vet ./...
+
   audit:
     runs-on: ubuntu-latest
     permissions:

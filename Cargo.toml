@@ -2,6 +2,7 @@
 name = "git_torrent"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.85"
 description = "Git descentralizado sobre Torrent/DHT em Rust (MVP)"
 
 [dependencies]
@@ -58,3 +59,13 @@ warnings = "warn"
 [lints.clippy]
 pedantic = "warn"
 nursery = "warn"
+
+# `git_torrent` is the canonical binary; `p2pgit` is an alias.
+[[bin]]
+name = "git_torrent"
+path = "src/main.rs"
+
+[[bin]]
+name = "p2pgit"
+path = "src/p2pgit-alias.rs"
+test = false

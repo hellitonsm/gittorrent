@@ -1,7 +1,7 @@
 //! BIP-39's 256-bit entropy encoding (24 English words + 8 checksum bits).
-//! The encoded entropy is the existing GitTorrent master key. This does not use
+//! The encoded entropy is the existing `GitTorrent` master key. This does not use
 //! the separate BIP-39 wallet-seed derivation or an additional passphrase.
-//! Word list: https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt
+//! Word list: <https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt>
 use anyhow::ensure;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;

@@ -19,7 +19,7 @@ pub const DEFAULT_NAMESPACE: &str = "open.p2pgit";
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
 pub fn commit_record_key(address: &str, hash: Option<&str>) -> String {
     match hash {
-        Some(h) => format!("{}#{}", address, h),
+        Some(h) => format!("{address}#{h}"),
         None => address.to_string(),
     }
 }
@@ -92,7 +92,7 @@ pub fn decode_head_record(
 /// Chave do registro mutável de um alias: `alias:<namespace>:<alias>`.
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
 pub fn alias_record_key(namespace: &str, alias: &str) -> String {
-    format!("alias:{}:{}", namespace, alias)
+    format!("alias:{namespace}:{alias}")
 }
 
 /// Identidade de uma dependência resolvida (alvo + commit fixado).
@@ -101,7 +101,7 @@ pub fn alias_record_key(namespace: &str, alias: &str) -> String {
 /// (alvo, hash fixado) aparecer duas vezes na montagem, há ciclo.
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
 pub fn dep_identity_key(target: &str, pinned_hash: &str) -> String {
-    format!("{}#{}", target, pinned_hash)
+    format!("{target}#{pinned_hash}")
 }
 
 /// Como o cliente reage a conteúdo suspeito ao baixar um commit.
@@ -227,7 +227,7 @@ impl AliasRegistry {
         let key = if query.contains('.') {
             query.to_string()
         } else {
-            format!("{}.{}", query, default_namespace)
+            format!("{query}.{default_namespace}")
         };
         self.records.get(&key)
     }
@@ -253,7 +253,7 @@ pub fn client_download_guard_at(
     validate_existing_binaries(commit, root.as_ref())
 }
 
-pub(crate) fn validate_commit_content(commit: &Commit, policy: GuardPolicy) -> anyhow::Result<()> {
+pub fn validate_commit_content(commit: &Commit, policy: GuardPolicy) -> anyhow::Result<()> {
     anyhow::ensure!(
         serde_json::to_vec(commit)?.len() <= crate::provenance::MAX_OBJECT_BYTES,
         "Objeto de commit excede 2 MiB"
@@ -266,7 +266,7 @@ pub(crate) fn validate_commit_content(commit: &Commit, policy: GuardPolicy) -> a
     }
 
     // 2. Verifica tamanho máximo de 512 KB.
-    let total_size: usize = commit.files.values().map(|v| v.len()).sum();
+    let total_size: usize = commit.files.values().map(std::string::String::len).sum();
     if total_size > crate::repo::MAX_COMMIT_SIZE_BYTES {
         anyhow::bail!("BLOQUEADO PELO CLIENTE: Commit remoto excede 512 KB.");
     }
@@ -281,7 +281,7 @@ pub(crate) fn validate_commit_content(commit: &Commit, policy: GuardPolicy) -> a
             ContentStatus::BinaryDetected(msg) | ContentStatus::Base64PayloadDetected(msg) => {
                 println!("\n==================== ALERTA DE SEGURANÇA ====================");
                 println!("O repositório remoto tentou enviar conteúdo suspeito/binário!");
-                println!("Detalhe: {}", msg);
+                println!("Detalhe: {msg}");
                 println!("RISCOS: Execução de código malicioso oculto, payloads ofuscados");
                 println!("        ou abuso da rede de código puro.");
                 println!("=============================================================");
@@ -299,8 +299,7 @@ pub(crate) fn validate_commit_content(commit: &Commit, policy: GuardPolicy) -> a
                 };
                 if !proceed {
                     anyhow::bail!(
-                        "Download abortado por motivo de segurança ({:?}). Use --yes para aceitar os avisos ou --strict para negar tudo automaticamente.",
-                        policy
+                        "Download abortado por motivo de segurança ({policy:?}). Use --yes para aceitar os avisos ou --strict para negar tudo automaticamente."
                     );
                 }
             }
@@ -466,8 +465,7 @@ impl HeadAnnouncement {
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
 // ============ Validação de registros na borda da rede ============
@@ -491,31 +489,25 @@ pub fn validate_commit_record(
     };
     anyhow::ensure!(
         address.ends_with(".p2pgit"),
-        "Chave de registro inválida: '{}'",
-        key
+        "Chave de registro inválida: '{key}'"
     );
 
     let key_owner = RepoIdentity::verify_address(address)?;
-    let commit: Commit = serde_json::from_slice(value).map_err(|e| {
-        anyhow::anyhow!("Registro na chave '{}' não é um commit válido: {}", key, e)
-    })?;
+    let commit: Commit = serde_json::from_slice(value)
+        .map_err(|e| anyhow::anyhow!("Registro na chave '{key}' não é um commit válido: {e}"))?;
 
     // O autor do commit deve ser o dono do endereço da chave (anti-spoofing).
     let owner_hex = hex::encode(key_owner.to_bytes());
     if !commit.author_pubkey.eq_ignore_ascii_case(&owner_hex) {
         anyhow::bail!(
-            "Commit na chave '{}' foi publicado por outra chave que não o dono do endereço.",
-            key
+            "Commit na chave '{key}' foi publicado por outra chave que não o dono do endereço."
         );
     }
 
     // Chave com hash fixado: o commit deve corresponder exatamente.
     if let Some(h) = expected_hash {
         if commit.compute_hash() != h {
-            anyhow::bail!(
-                "Commit na chave '{}' não corresponde ao hash fixado na chave.",
-                key
-            );
+            anyhow::bail!("Commit na chave '{key}' não corresponde ao hash fixado na chave.");
         }
     }
 
@@ -607,7 +599,7 @@ mod tests {
         assert!(!forged.is_valid());
 
         // seq retrocedido não muda a validade da assinatura (o peer compara com o cache).
-        let mut rewound = env.clone();
+        let mut rewound = env;
         rewound.seq = 99;
         assert!(!rewound.is_valid());
     }

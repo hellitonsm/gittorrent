@@ -199,11 +199,11 @@ fn validate_private_directory(
     if data_dir.parent().is_none()
         || data_dir
             .file_name()
-            .map_or(true, |name| name != expected_leaf)
+            .is_none_or(|name| name != expected_leaf)
         || data_dir
             .parent()
             .and_then(Path::file_name)
-            .map_or(true, |name| name != "p2pgit")
+            .is_none_or(|name| name != "p2pgit")
         || data_dir == working_dir
         || working_dir.starts_with(&data_dir)
         || std::env::current_dir()
@@ -257,7 +257,7 @@ pub fn render_unit(config_path: &Path, binary: &Path, format: &str) -> anyhow::R
 }
 
 impl ServiceKind {
-    fn as_str(self) -> &'static str {
+    const fn as_str(self) -> &'static str {
         match self {
             Self::Registry => "registry",
             Self::Daemon => "daemon",

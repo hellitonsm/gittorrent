@@ -73,7 +73,7 @@ impl RepositoryOrigin {
     pub fn is_valid(&self) -> bool {
         self.version == 1
             && address_key(&self.address).is_ok_and(|key| key == self.author_pubkey)
-            && self.upstream.as_ref().map_or(true, |source| {
+            && self.upstream.as_ref().is_none_or(|source| {
                 source.address != self.address
                     && address_key(&source.address).is_ok()
                     && valid_hash(&source.commit_hash)
@@ -208,30 +208,27 @@ pub fn validate_graph<'a>(
                 if let Some(record) = &current.origin {
                     ensure!(record == origin, "Declarações de origem divergentes");
                 }
-                match &current.parent_hash {
-                    Some(parent) => {
-                        let parent_commit = objects[parent];
-                        if parent_commit.author_pubkey != origin.author_pubkey {
-                            let source = origin
-                                .upstream
-                                .as_ref()
-                                .context("Pai de outra identidade sem declaração de fork")?;
-                            ensure!(
-                                source.commit_hash == *parent
-                                    && address_key(&source.address)? == parent_commit.author_pubkey,
-                                "Origem do fork não corresponde ao commit base"
-                            );
-                            break;
-                        }
-                        current = parent_commit;
-                    }
-                    None => {
+                if let Some(parent) = &current.parent_hash {
+                    let parent_commit = objects[parent];
+                    if parent_commit.author_pubkey != origin.author_pubkey {
+                        let source = origin
+                            .upstream
+                            .as_ref()
+                            .context("Pai de outra identidade sem declaração de fork")?;
                         ensure!(
-                            origin.upstream.is_none(),
-                            "Fork não alcança sua base declarada"
+                            source.commit_hash == *parent
+                                && address_key(&source.address)? == parent_commit.author_pubkey,
+                            "Origem do fork não corresponde ao commit base"
                         );
                         break;
                     }
+                    current = parent_commit;
+                } else {
+                    ensure!(
+                        origin.upstream.is_none(),
+                        "Fork não alcança sua base declarada"
+                    );
+                    break;
                 }
             }
         }
@@ -315,7 +312,15 @@ pub fn read_bundle(path: &Path) -> anyhow::Result<CommitBundle> {
         Bundle(CommitBundle),
         Commit(Commit),
     }
-    let mut bundle = match read_json(std::fs::File::open(path)?, MAX_PROOF_BYTES)? {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().context("arquivo sem nome")?;
+    let dir = worktree::open_existing_root(parent)?.context("diretório ausente")?;
+    let file =
+        worktree::read_existing_file(&dir, Path::new(file_name))?.context("arquivo ausente")?;
+    let mut bundle = match read_json(file, MAX_PROOF_BYTES)? {
         Input::Bundle(bundle) => bundle,
         Input::Commit(head) => {
             let ancestry = if path
@@ -345,8 +350,44 @@ pub fn local_head(root: &cap_std::fs::Dir) -> anyhow::Result<Option<Commit>> {
     load_object(root, hash.trim()).map(Some)
 }
 
+/// Called only after an authenticated registry recovery/transfer has succeeded.
+pub fn transition_identity(root: &cap_std::fs::Dir, id: &RepoIdentity) -> anyhow::Result<()> {
+    let head = local_head(root)?;
+    if let Some(existing) = load_origin(root)? {
+        if existing.author_pubkey == id.public_key_hex {
+            return Ok(());
+        }
+        if let Some(head) = &head {
+            load_graph(root, head)?;
+        }
+        let source = head
+            .as_ref()
+            .map(|head| -> anyhow::Result<_> {
+                let key: [u8; 32] = hex::decode(&head.author_pubkey)?
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("Autor inválido"))?;
+                Ok(ForkSource {
+                    address: RepoIdentity::derive_tor_address(
+                        &ed25519_dalek::VerifyingKey::from_bytes(&key)?,
+                    ),
+                    commit_hash: head.compute_hash(),
+                })
+            })
+            .transpose()?;
+        let origin = RepositoryOrigin::create(id, source)?;
+        worktree::write_file(
+            root,
+            Path::new(ORIGIN_FILE),
+            serde_json::to_vec(&origin)?.as_slice(),
+        )?;
+    } else {
+        ensure_origin(root, id, head.as_ref())?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
-pub(crate) mod tests {
+pub mod tests {
     use super::*;
 
     pub fn signed(id: &RepoIdentity, parent: Option<String>, origin: RepositoryOrigin) -> Commit {
@@ -523,40 +564,4 @@ pub(crate) mod tests {
         validate_graph(&recovered, &[next, legacy]).unwrap();
         assert_eq!(load_object(&root, &hash).unwrap().compute_hash(), hash);
     }
-}
-
-/// Called only after an authenticated registry recovery/transfer has succeeded.
-pub fn transition_identity(root: &cap_std::fs::Dir, id: &RepoIdentity) -> anyhow::Result<()> {
-    let head = local_head(root)?;
-    if let Some(existing) = load_origin(root)? {
-        if existing.author_pubkey == id.public_key_hex {
-            return Ok(());
-        }
-        if let Some(head) = &head {
-            load_graph(root, head)?;
-        }
-        let source = head
-            .as_ref()
-            .map(|head| -> anyhow::Result<_> {
-                let key: [u8; 32] = hex::decode(&head.author_pubkey)?
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("Autor inválido"))?;
-                Ok(ForkSource {
-                    address: RepoIdentity::derive_tor_address(
-                        &ed25519_dalek::VerifyingKey::from_bytes(&key)?,
-                    ),
-                    commit_hash: head.compute_hash(),
-                })
-            })
-            .transpose()?;
-        let origin = RepositoryOrigin::create(id, source)?;
-        worktree::write_file(
-            root,
-            Path::new(ORIGIN_FILE),
-            serde_json::to_vec(&origin)?.as_slice(),
-        )?;
-    } else {
-        ensure_origin(root, id, head.as_ref())?;
-    }
-    Ok(())
 }

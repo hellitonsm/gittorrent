@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-/// CHECKSUM_DOMAIN para derivação do endereço estilo Tor.
+/// `CHECKSUM_DOMAIN` para derivação do endereço estilo Tor.
 const CHECKSUM_DOMAIN: &[u8] = b".p2pgit checksum";
 
 /// Wrapper que zera a memória ao cair (protege chaves privadas).
@@ -58,14 +58,16 @@ impl RepoIdentity {
     }
 
     /// Cria uma identidade a partir de uma seed de assinatura de 32 bytes.
-    pub fn from_seed(seed: [u8; 32], alias: Option<String>) -> Self {
+    pub fn from_seed(mut seed: [u8; 32], alias: Option<String>) -> Self {
         let signing_key = SigningKey::from_bytes(&seed);
         let verifying_key = signing_key.verifying_key();
         let address = Self::derive_tor_address(&verifying_key);
+        let private_key_hex = hex::encode(seed);
+        seed.zeroize();
 
         Self {
             public_key_hex: hex::encode(verifying_key.to_bytes()),
-            private_key_hex: Some(hex::encode(seed)),
+            private_key_hex: Some(private_key_hex),
             onion_like_address: address,
             alias,
         }
@@ -86,19 +88,23 @@ impl RepoIdentity {
         raw_addr.push(0x03); // Versão 3
 
         let encoded = BASE32_NOPAD.encode(&raw_addr).to_lowercase();
-        format!("{}.p2pgit", encoded)
+        format!("{encoded}.p2pgit")
     }
 
     /// Reconstroi a chave pública a partir do endereço (valida checksum e versão).
+    /// O sufixo `.p2pgit` é aceito case-insensitive; a forma canônica usa minúsculas.
     pub fn verify_address(address: &str) -> anyhow::Result<VerifyingKey> {
         let suffix = ".p2pgit";
-        let body = address
-            .strip_suffix(suffix)
-            .ok_or_else(|| anyhow::anyhow!("Endereço deve terminar em '{}'", suffix))?;
+        if address.len() < suffix.len()
+            || !address[address.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        {
+            anyhow::bail!("Endereço deve terminar em '{suffix}'");
+        }
+        let body = &address[..address.len() - suffix.len()];
 
         let raw = BASE32_NOPAD
             .decode(body.to_uppercase().as_bytes())
-            .map_err(|e| anyhow::anyhow!("Endereço Base32 inválido: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("Endereço Base32 inválido: {e}"))?;
 
         if raw.len() != 35 {
             anyhow::bail!("Endereço com tamanho inválido ({} bytes)", raw.len());
@@ -121,11 +127,16 @@ impl RepoIdentity {
         }
 
         let key = VerifyingKey::from_bytes(&pub_arr)
-            .map_err(|e| anyhow::anyhow!("Chave pública inválida: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("Chave pública inválida: {e}"))?;
         if key.is_weak() {
             anyhow::bail!("Chave pública fraca (ordem pequena) não é permitida");
         }
         Ok(key)
+    }
+
+    /// Forma canônica de um endereço `.p2pgit`: Base32 minúsculo + sufixo `.p2pgit`.
+    pub fn canonical_address(address: &str) -> anyhow::Result<String> {
+        Ok(Self::derive_tor_address(&Self::verify_address(address)?))
     }
 
     /// Assina o hash de um commit (apenas quem tem a chave privada consegue).
@@ -140,7 +151,7 @@ impl RepoIdentity {
                 .map_err(|_| anyhow::anyhow!("Tamanho de chave inválido"))?,
         );
 
-        let signing_key = SigningKey::from_bytes(&*priv_bytes);
+        let signing_key = SigningKey::from_bytes(&priv_bytes);
         let signature: Signature = signing_key.sign(data);
         Ok(hex::encode(signature.to_bytes()))
     }

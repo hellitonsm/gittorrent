@@ -5,7 +5,7 @@
 //! Registros Kademlia:
 //! - `<endereço>`         → HEAD do repositório (commit JSON assinado)
 //! - `<endereço>#<hash>`  → commits do histórico
-//! - `alias:<ns>:<alias>` → AliasEnvelope (registro mutável BEP-44 style)
+//! - `alias:<ns>:<alias>` → `AliasEnvelope` (registro mutável BEP-44 style)
 //!
 //! HEADs, objetos e aliases possuem validadores próprios antes do uso/publicação.
 //!
@@ -44,7 +44,7 @@ const GET_ATTEMPTS: u32 = 5;
 /// A PR can carry a bounded graph; individual commit objects remain <= 2 MiB.
 const MAX_RECORD_BYTES: usize = crate::provenance::MAX_PROOF_BYTES + 16 * 1024;
 /// TTL dos registros (padrão do libp2p é 36 h — curto demais para commits).
-const RECORD_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
+const RECORD_TTL: Duration = Duration::from_hours(720);
 
 #[derive(Debug)]
 struct BehaviourError(String);
@@ -100,7 +100,7 @@ async fn run_event_loop(
                     // Depuração da rede: `P2PGIT_DEBUG_EVENTS=1 <cmd>` imprime
                     // todos os eventos do swarm rotulados pelo PeerId local.
                     if std::env::var("P2PGIT_DEBUG_EVENTS").is_ok() {
-                        eprintln!("[{}]: {:?}", label, ev);
+                        eprintln!("[{label}]: {ev:?}");
                     }
                     // Identify: o endereço que o par observou para nós é um
                     // endereço externo confirmado — é o que tira o kad do modo
@@ -156,9 +156,12 @@ fn handle_cmd(swarm: &mut Swarm<Behaviour>, cmd: NodeCommand) {
                         .behaviour_mut()
                         .kademlia
                         .add_address(&peer_id, strip_p2p(&addr));
-                    swarm.dial(addr).map(|_| peer_id).map_err(|e| e.to_string())
+                    swarm
+                        .dial(addr)
+                        .map(|()| peer_id)
+                        .map_err(|e| e.to_string())
                 }
-                None => Err(format!("endereço sem /p2p/<peer_id>: {}", addr)),
+                None => Err(format!("endereço sem /p2p/<peer_id>: {addr}")),
             };
             let _ = tx.send(result);
         }
@@ -188,7 +191,7 @@ fn handle_cmd(swarm: &mut Swarm<Behaviour>, cmd: NodeCommand) {
                 .kademlia
                 .bootstrap()
                 .map(|_| ())
-                .map_err(|e| format!("{:?}", e));
+                .map_err(|e| format!("{e:?}"));
             let _ = tx.send(result);
         }
         NodeCommand::Subscribe(topic, tx) => {
@@ -262,7 +265,7 @@ impl P2pNode {
                     gossipsub::MessageAuthenticity::Signed(key.clone()),
                     gossip_config,
                 )
-                .map_err(|e| BehaviourError(format!("gossipsub: {}", e)))?;
+                .map_err(|e| BehaviourError(format!("gossipsub: {e}")))?;
 
                 let identify = identify::Behaviour::new(identify::Config::new(
                     "p2pgit/1.0".into(),
@@ -288,7 +291,7 @@ impl P2pNode {
 
         for relay in relays {
             let relay_peer = extract_peer_id(&relay)
-                .ok_or_else(|| anyhow!("relay sem /p2p/<peer_id>: {}", relay))?;
+                .ok_or_else(|| anyhow!("relay sem /p2p/<peer_id>: {relay}"))?;
             swarm
                 .behaviour_mut()
                 .kademlia
@@ -296,7 +299,7 @@ impl P2pNode {
             let circuit_addr = relay.clone().with(libp2p::multiaddr::Protocol::P2pCircuit);
             swarm
                 .listen_on(circuit_addr.clone())
-                .with_context(|| format!("solicitando reserva no relay {}", circuit_addr))?;
+                .with_context(|| format!("solicitando reserva no relay {circuit_addr}"))?;
         }
 
         let peer_id = *swarm.local_peer_id();
@@ -323,7 +326,7 @@ impl P2pNode {
         Ok(node)
     }
 
-    pub fn peer_id(&self) -> PeerId {
+    pub const fn peer_id(&self) -> PeerId {
         self.peer_id
     }
 
@@ -334,7 +337,7 @@ impl P2pNode {
             .unwrap_or_default()
     }
 
-    /// Endereços de escuta completos com /p2p/<peer_id> (prontos para bootstrap).
+    /// Endereços de escuta completos com /p2p/<`peer_id`> (prontos para bootstrap).
     pub fn dialable_addrs(&self) -> Vec<Multiaddr> {
         let mut addrs = self.listen_addrs();
         for a in &mut addrs {
@@ -384,19 +387,19 @@ impl P2pNode {
             .map_err(|_| anyhow::anyhow!("task de rede não respondeu"))
     }
 
-    /// Conecta a um bootstrap node: extrai o PeerId, adiciona na tabela do
+    /// Conecta a um bootstrap node: extrai o `PeerId`, adiciona na tabela do
     /// kad e aguarda a conexão + a troca de `identify`.
     ///
     /// O `identify` é obrigatório aqui: sem ele o par não confirma nosso
     /// endereço externo e continua em modo Client (ignora requests kad).
     pub async fn connect_bootstrap(&mut self, full_addr: Multiaddr) -> anyhow::Result<PeerId> {
         let peer_id = extract_peer_id(&full_addr)
-            .ok_or_else(|| anyhow!("endereço de bootstrap sem /p2p/<peer_id>: {}", full_addr))?;
+            .ok_or_else(|| anyhow!("endereço de bootstrap sem /p2p/<peer_id>: {full_addr}"))?;
 
         let dialed = self
             .send_command(|tx| NodeCommand::Dial(full_addr.clone(), tx))
             .await?;
-        dialed.map_err(|e| anyhow!("discando bootstrap {}: {}", full_addr, e))?;
+        dialed.map_err(|e| anyhow!("discando bootstrap {full_addr}: {e}"))?;
 
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let mut connected_at: Option<Instant> = None;
@@ -405,14 +408,14 @@ impl P2pNode {
             if remaining.is_zero() {
                 return match connected_at {
                     Some(_) => Ok(peer_id), // conectou; identify pode estar atrasado
-                    None => bail!("timeout conectando ao bootstrap {}", full_addr),
+                    None => bail!("timeout conectando ao bootstrap {full_addr}"),
                 };
             }
             match tokio::time::timeout(remaining, self.events.recv()).await {
                 Err(_) => {
                     return match connected_at {
                         Some(_) => Ok(peer_id),
-                        None => bail!("timeout conectando ao bootstrap {}", full_addr),
+                        None => bail!("timeout conectando ao bootstrap {full_addr}"),
                     }
                 }
                 Ok(None) => bail!("swarm encerrado"),
@@ -434,7 +437,7 @@ impl P2pNode {
     async fn start_kademlia_bootstrap(&self) -> anyhow::Result<()> {
         self.send_command(NodeCommand::StartBootstrap)
             .await?
-            .map_err(|e| anyhow::anyhow!("bootstrap: {}", e))
+            .map_err(|e| anyhow::anyhow!("bootstrap: {e}"))
     }
 
     /// Grava o registro no store local e replica para os peers mais próximos.
@@ -453,7 +456,7 @@ impl P2pNode {
         let qid = self
             .send_command(|tx| NodeCommand::StartPutRecord(key.to_string(), value, tx))
             .await?
-            .map_err(|e| anyhow!("falha ao gravar registro '{}': {}", key, e))?;
+            .map_err(|e| anyhow!("falha ao gravar registro '{key}': {e}"))?;
 
         let deadline = Instant::now() + PUT_TIMEOUT;
         loop {
@@ -461,8 +464,7 @@ impl P2pNode {
             match tokio::time::timeout(remaining, self.events.recv()).await {
                 Err(_) => {
                     bail!(
-                        "[DHT] registro '{}' armazenado localmente; propagação não confirmada",
-                        key
+                        "[DHT] registro '{key}' armazenado localmente; propagação não confirmada"
                     );
                 }
                 Ok(None) => bail!("swarm encerrado"),
@@ -472,9 +474,7 @@ impl P2pNode {
                     kad::QueryResult::PutRecord(Ok(_)) => return Ok(()),
                     kad::QueryResult::PutRecord(Err(e)) => {
                         bail!(
-                            "[DHT] registro '{}' armazenado localmente; propagação falhou: {}",
-                            key,
-                            e
+                            "[DHT] registro '{key}' armazenado localmente; propagação falhou: {e}"
                         );
                     }
                     _ => continue,
@@ -502,7 +502,7 @@ impl P2pNode {
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 match tokio::time::timeout(remaining, self.events.recv()).await {
-                    Err(_) => bail!("timeout buscando registro '{}' na DHT", key),
+                    Err(_) => bail!("timeout buscando registro '{key}' na DHT"),
                     Ok(None) => bail!("swarm encerrado"),
                     Ok(Some(SwarmEvent::Behaviour(BehaviourEvent::Kademlia(
                         kad::Event::OutboundQueryProgressed {
@@ -514,9 +514,7 @@ impl P2pNode {
                             // pode responder acima do teto que respeitamos no put.
                             anyhow::ensure!(
                                 r.record.value.len() <= MAX_RECORD_BYTES,
-                                "registro '{}' recebido excede {} bytes",
-                                key,
-                                MAX_RECORD_BYTES
+                                "registro '{key}' recebido excede {MAX_RECORD_BYTES} bytes"
                             );
                             return Ok(Some(r.record.value));
                         }
@@ -542,13 +540,13 @@ impl P2pNode {
     pub async fn gossip_subscribe(&mut self, topic: &str) -> anyhow::Result<()> {
         self.send_command(|tx| NodeCommand::Subscribe(topic.to_string(), tx))
             .await?
-            .map_err(|e| anyhow::anyhow!("subscribe '{}': {}", topic, e))
+            .map_err(|e| anyhow::anyhow!("subscribe '{topic}': {e}"))
     }
 
     pub async fn gossip_publish(&mut self, topic: &str, data: Vec<u8>) -> anyhow::Result<()> {
         self.send_command(|tx| NodeCommand::Publish(topic.to_string(), data, tx))
             .await?
-            .map_err(|e| anyhow::anyhow!("publish '{}': {}", topic, e))
+            .map_err(|e| anyhow::anyhow!("publish '{topic}': {e}"))
     }
 }
 
@@ -578,7 +576,7 @@ pub fn parse_bootstrap(list: &[String]) -> anyhow::Result<Vec<Multiaddr>> {
     list.iter()
         .map(|s| {
             s.parse::<Multiaddr>()
-                .with_context(|| format!("endereço inválido: {}", s))
+                .with_context(|| format!("endereço inválido: {s}"))
         })
         .collect()
 }
@@ -590,7 +588,7 @@ pub fn parse_relays(list: &[String]) -> anyhow::Result<Vec<Multiaddr>> {
         .map(|s| {
             let addr = s
                 .parse::<Multiaddr>()
-                .with_context(|| format!("relay multiaddr inválido '{}'", s))?;
+                .with_context(|| format!("relay multiaddr inválido '{s}'"))?;
             let protocols: Vec<_> = addr.iter().collect();
             let valid_endpoint = match protocols.as_slice() {
                 [
@@ -612,8 +610,7 @@ pub fn parse_relays(list: &[String]) -> anyhow::Result<Vec<Multiaddr>> {
             };
             anyhow::ensure!(
                 valid_endpoint,
-                "relay '{}' deve ser um endpoint TCP direto no formato /ip4|ip6/<ip>/tcp/<porta>/p2p/<peer_id>",
-                s
+                "relay '{s}' deve ser um endpoint TCP direto no formato /ip4|ip6/<ip>/tcp/<porta>/p2p/<peer_id>"
             );
             Ok(addr)
         })
@@ -652,8 +649,11 @@ fn split_alias(target: &str) -> (String, String) {
 /// (35 bytes codificados em base32 sem padding) identifica um endereço.
 fn looks_like_address(target: &str) -> bool {
     target
-        .strip_suffix(".p2pgit")
+        .get(..target.len().saturating_sub(".p2pgit".len()))
         .is_some_and(|body| body.len() == 56 && body.bytes().all(|b| b.is_ascii_alphanumeric()))
+        && target
+            .get(target.len().saturating_sub(".p2pgit".len())..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".p2pgit"))
 }
 
 /// Resolve um endereço `.p2pgit` ou um alias BEP-44 para o endereço final.
@@ -663,8 +663,8 @@ fn looks_like_address(target: &str) -> bool {
 /// do corpo é o que os distingue.
 async fn resolve_address(node: &mut P2pNode, target: &str) -> anyhow::Result<String> {
     if looks_like_address(target) {
-        RepoIdentity::verify_address(target)?; // checksum e versão
-        return Ok(target.to_string());
+        // checksum/versão + forma canônica para chaves DHT
+        return RepoIdentity::canonical_address(target);
     }
     let (alias, namespace) = split_alias(target);
     let key = alias_record_key(&namespace, &alias);
@@ -681,7 +681,7 @@ async fn resolve_address(node: &mut P2pNode, target: &str) -> anyhow::Result<Str
     remember_alias_seq(&key, envelope.seq)?;
     crate::trust::accept_alias(&crate::trust::cache_path()?, &alias, &namespace, &envelope)?;
     println!("Alias '{key}' -> {}", envelope.record.target_address);
-    Ok(envelope.record.target_address)
+    RepoIdentity::canonical_address(&envelope.record.target_address)
 }
 
 /// Persiste `AliasEnvelope.seq` por chave e rejeita rollback.
@@ -820,21 +820,25 @@ pub async fn resolve_target_address(
     resolve_address(&mut node, target).await
 }
 
+fn canonical_target_or_original(target: &str) -> String {
+    RepoIdentity::canonical_address(target).unwrap_or_else(|_| target.to_string())
+}
+
 /// Tópico gossipsub dos PRs destinados a um endereço.
 pub fn pr_topic(target: &str) -> String {
-    format!("p2pgit/pr/{}/v2", target)
+    format!("p2pgit/pr/{}/v2", canonical_target_or_original(target))
 }
 
 /// Chave do registro de um PR na DHT.
 pub fn pr_record_key(target: &str, pr_id: &str) -> String {
-    format!("pr:{}#{}", target, pr_id)
+    format!("pr:{}#{}", canonical_target_or_original(target), pr_id)
 }
 
 /// Chave do índice de PRs de um repositório (lista de `pr_id`s).
 /// Kademlia não faz busca por prefixo — sem um índice, ninguém conseguiria
 /// descobrir quais PRs existem para um endereço.
 pub fn pr_index_key(target: &str) -> String {
-    format!("{}#prs", target)
+    format!("{}#prs", canonical_target_or_original(target))
 }
 
 /// Teto de entradas no índice de PRs: limita o custo de listagem e o tamanho
@@ -845,16 +849,16 @@ const MAX_PR_INDEX_ENTRIES: usize = 256;
 ///
 /// JSON inválido é tratado como envenenamento (erro explícito, nunca `default`,
 /// que apagaria as entradas legítimas na próxima escrita). IDs com formato
-/// inválido são descartados — `pr_id` é sempre 16 hex (prefixo do fork hash).
+/// inválido são descartados — `pr_id` é o hash completo de 64 hex do commit proposto.
 fn parse_pr_index(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
     let mut index: Vec<String> = serde_json::from_slice(bytes)
         .map_err(|e| anyhow!("índice de PRs corrompido na DHT: {e}"))?;
     let before = index.len();
+    index.retain(|p| crate::repo::is_pr_id(p));
     index.truncate(MAX_PR_INDEX_ENTRIES);
     if index.len() != before {
         eprintln!("[pr] índice de PRs truncado em {MAX_PR_INDEX_ENTRIES} entradas");
     }
-    index.retain(|p| crate::repo::is_pr_id(p));
     Ok(index)
 }
 
@@ -872,6 +876,10 @@ async fn append_pr_index(node: &mut P2pNode, target: &str, pr_id: &str) -> anyho
             return Ok(());
         }
         let mut updated = current;
+        anyhow::ensure!(
+            updated.len() < MAX_PR_INDEX_ENTRIES,
+            "índice de PRs de '{target}' excede {MAX_PR_INDEX_ENTRIES} entradas"
+        );
         updated.push(pr_id.to_string());
         updated.sort();
         node.put_record(&key, serde_json::to_vec(&updated)?).await?;
@@ -901,23 +909,25 @@ pub async fn publish_pr(
     relays: &[String],
 ) -> anyhow::Result<()> {
     anyhow::ensure!(pr.is_valid(), "PR com assinatura inválida — não publicado");
+    let target = RepoIdentity::canonical_address(target)?;
     anyhow::ensure!(
-        pr.target_repo_address == target,
+        crate::provenance::address_key(&pr.target_repo_address)?
+            == crate::provenance::address_key(&target)?,
         "PR destina-se a '{}', não a '{}'",
         pr.target_repo_address,
         target
     );
     let payload = serde_json::to_vec(pr)?;
-    let key = pr_record_key(target, &pr.pr_id);
+    let key = pr_record_key(&target, &pr.pr_id);
 
     let mut node = P2pNode::new(parse_bootstrap(bootstrap)?, parse_relays(relays)?).await?;
     node.put_record(&key, payload.clone()).await?;
     // Índice determinístico: sem ele ninguém descobre os PRs do repositório.
-    append_pr_index(&mut node, target, &pr.pr_id).await?;
+    append_pr_index(&mut node, &target, &pr.pr_id).await?;
     // Gossipsub (fast path, best effort): dá tempo da malha se formar.
-    node.gossip_subscribe(&pr_topic(target)).await?;
+    node.gossip_subscribe(&pr_topic(&target)).await?;
     tokio::time::sleep(Duration::from_millis(750)).await;
-    if let Err(e) = node.gossip_publish(&pr_topic(target), payload).await {
+    if let Err(e) = node.gossip_publish(&pr_topic(&target), payload).await {
         eprintln!("[pr] anúncio gossip não propagou ({e}); o registro na DHT basta");
     }
     Ok(())
@@ -931,8 +941,9 @@ pub async fn list_prs(
     bootstrap: &[String],
     relays: &[String],
 ) -> anyhow::Result<Vec<PullRequest>> {
+    let target = RepoIdentity::canonical_address(target)?;
     let mut node = P2pNode::new(parse_bootstrap(bootstrap)?, parse_relays(relays)?).await?;
-    let index: Vec<String> = match node.get_record(&pr_index_key(target)).await? {
+    let index: Vec<String> = match node.get_record(&pr_index_key(&target)).await? {
         Some(bytes) => parse_pr_index(&bytes)?,
         None => return Ok(Vec::new()),
     };
@@ -941,10 +952,14 @@ pub async fn list_prs(
         if !crate::repo::is_pr_id(&pr_id) {
             continue;
         }
-        let key = pr_record_key(target, &pr_id);
+        let key = pr_record_key(&target, &pr_id);
         if let Some(bytes) = node.get_record(&key).await? {
             if let Ok(pr) = serde_json::from_slice::<PullRequest>(&bytes) {
-                if pr.is_valid() && pr.target_repo_address == target && pr.pr_id == pr_id {
+                if pr.is_valid()
+                    && crate::provenance::address_key(&pr.target_repo_address).ok()
+                        == crate::provenance::address_key(&target).ok()
+                    && pr.pr_id == pr_id
+                {
                     prs.push(pr);
                 }
             }
@@ -966,7 +981,7 @@ pub fn store_pr_inbox(pr: &PullRequest) -> anyhow::Result<bool> {
 
     let mut inbox: Vec<PullRequest> = match std::fs::read_to_string(path) {
         Ok(raw) => {
-            serde_json::from_str(&raw).map_err(|e| anyhow!("inbox de PRs corrompido ({})", e))?
+            serde_json::from_str(&raw).map_err(|e| anyhow!("inbox de PRs corrompido ({e})"))?
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error.into()),
@@ -1104,7 +1119,7 @@ async fn seed_local_repo_with_identity(
                 continue;
             }
             let seq = next_seq()?;
-            let envelope = AliasEnvelope::create(&id, seq, &record.alias, &record.namespace)?;
+            let envelope = AliasEnvelope::create(id, seq, &record.alias, &record.namespace)?;
             let key = alias_record_key(&record.namespace, &record.alias);
             node.put_record(&key, serde_json::to_vec(&envelope)?)
                 .await?;
@@ -1154,7 +1169,7 @@ where
     let mut node = P2pNode::new(parse_bootstrap(&bootstrap)?, parse_relays(&relays)?).await?;
     println!("PeerId: {}", node.peer_id());
     for addr in node.dialable_addrs() {
-        println!("Ouvindo em: {}", addr);
+        println!("Ouvindo em: {addr}");
     }
 
     node.gossip_subscribe(ANNOUNCE_TOPIC).await?;
@@ -1168,7 +1183,7 @@ where
     if let Some(address) = &own_address {
         match node.gossip_subscribe(&pr_topic(address)).await {
             Ok(()) => println!("Aguardando PRs no tópico '{}'", pr_topic(address)),
-            Err(e) => eprintln!("[pr] não foi possível subscrever: {}", e),
+            Err(e) => eprintln!("[pr] não foi possível subscrever: {e}"),
         }
     }
 
@@ -1176,11 +1191,11 @@ where
     if let Some(identity) = &local_identity {
         match seed_local_repo_with_identity(&mut node, identity).await {
             Ok(n) if n > 0 => {
-                println!("{} registro(s) semeado(s) na DHT.", n);
+                println!("{n} registro(s) semeado(s) na DHT.");
                 published_head = std::fs::read_to_string(".p2pgit/HEAD").ok();
             }
             Ok(_) => println!("Nada para semear (repo não inicializado ou sem commits/aliases)."),
-            Err(e) => eprintln!("[seed] {}", e),
+            Err(e) => eprintln!("[seed] {e}"),
         }
     } else {
         println!("Sem identidade local válida; ignorando semeadura e anúncio do HEAD.");
@@ -1190,13 +1205,13 @@ where
     if let Some(id) = &local_identity {
         let root = crate::worktree::open_root(std::path::Path::new("."))?;
         if let Ok(Some(head)) = crate::provenance::local_head(&root) {
-            let ann = HeadAnnouncement::new(&id, &head.compute_hash())?;
+            let ann = HeadAnnouncement::new(id, &head.compute_hash())?;
             match node
                 .gossip_publish(ANNOUNCE_TOPIC, serde_json::to_vec(&ann)?)
                 .await
             {
                 Ok(()) => println!("Anúncio de HEAD publicado: {}", &ann.head_hash[..12]),
-                Err(e) => eprintln!("[announce] {}", e),
+                Err(e) => eprintln!("[announce] {e}"),
             }
         }
     }
@@ -1207,7 +1222,7 @@ where
     tokio::pin!(shutdown);
     loop {
         let event = tokio::select! {
-            _ = &mut shutdown => break,
+            () = &mut shutdown => break,
             _ = refresh.tick() => {
                 if let Some(identity) = &local_identity {
                     let head = std::fs::read_to_string(".p2pgit/HEAD").ok();
@@ -1239,19 +1254,19 @@ where
                     println!("Bootstrap: peer={}, restantes={}", b.peer, b.num_remaining);
                 }
                 kad::QueryResult::Bootstrap(Err(e)) => {
-                    eprintln!("Bootstrap erro: {:?}", e);
+                    eprintln!("Bootstrap erro: {e:?}");
                 }
                 _ => {}
             },
             SwarmEvent::ConnectionEstablished { peer_id, .. } => {
-                println!("Peer conectado: {}", peer_id);
+                println!("Peer conectado: {peer_id}");
             }
             SwarmEvent::NewListenAddr { address, .. }
                 if address
                     .iter()
                     .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit)) =>
             {
-                println!("Reserva de relay confirmada: {}", address);
+                println!("Reserva de relay confirmada: {address}");
             }
             SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(gossipsub::Event::Message {
                 message,
@@ -1278,7 +1293,7 @@ where
                             pr.proposed_commit.files.len()
                         ),
                         Ok(false) => println!("PR {} já estava no inbox — ignorado.", pr.pr_id),
-                        Err(e) => eprintln!("[pr] falha ao salvar inbox: {}", e),
+                        Err(e) => eprintln!("[pr] falha ao salvar inbox: {e}"),
                     }
                     continue;
                 }
@@ -1352,20 +1367,22 @@ mod tests {
         assert!(parse_pr_index(b"not-json").is_err());
         assert!(parse_pr_index(b"{}").is_err());
 
-        // IDs fora do formato `pr_id` (16 hex) são descartados.
+        // IDs fora do formato `pr_id` (64 hex minúsculo) são descartados.
+        let valid = "0123456789abcdef".repeat(4);
         let index = serde_json::to_vec(&vec![
-            "0123456789abcdef".to_string(),
+            valid.clone(),
             "curto".to_string(),
-            "gggggggggggggggg".to_string(),
-            "0123456789ABCDEF".to_string(),
+            "g".repeat(64),
+            valid.to_ascii_uppercase(),
+            "0123456789abcdef".to_string(),
         ])
         .unwrap();
         let parsed = parse_pr_index(&index).unwrap();
-        assert_eq!(parsed, vec!["0123456789abcdef", "0123456789ABCDEF"]);
+        assert_eq!(parsed, vec![valid]);
 
         // Teto de entradas: limita o custo de listagem sob registro envenenado.
         let big: Vec<String> = (0..MAX_PR_INDEX_ENTRIES + 10)
-            .map(|i| format!("{i:016x}"))
+            .map(|i| format!("{i:064x}"))
             .collect();
         let parsed = parse_pr_index(&serde_json::to_vec(&big).unwrap()).unwrap();
         assert_eq!(parsed.len(), MAX_PR_INDEX_ENTRIES);

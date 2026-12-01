@@ -45,8 +45,8 @@ Os testes permanentes cobrem:
 - Sequência estável em retries, recusa de retrocesso e troca de dono de alias.
 - Exclusão mútua das operações locais.
 
-Resultado local: 81 testes unitários com a feature de rede, nove testes de
-integração Rust e cinco testes da GUI passaram. `go vet`, formatação e diffs
+Resultado local atual: **103 testes Rust** com `cargo test --all-features --all-targets` e
+**4 testes da GUI Go** com `go test ./...` passaram. `go vet`, formatação e diffs
 foram conferidos; os executáveis nativos foram recompilados.
 
 Arquivos: `tests/provenance.rs`, `tests/desktop.rs` e testes dos módulos

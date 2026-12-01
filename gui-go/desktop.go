@@ -362,25 +362,50 @@ func (d *desktop) renderDetails() {
 }
 func (d *desktop) commitGraph(r repository) fyne.CanvasObject {
 	rows := container.NewVBox()
-	hash := r.Status.Head
+	ctx := context.Background()
+	// Re-verify immediately before rendering; no trust in earlier file reads.
+	if _, err := d.backend.run(ctx, r.Path, nil, "verify", r.Path, "--chain"); err != nil {
+		rows.Add(caption("Histórico não pôde ser verificado: " + err.Error()))
+		return rows
+	}
+	if _, err := d.backend.run(ctx, r.Path, nil, "log"); err != nil {
+		rows.Add(caption("Histórico não pôde ser lido: " + err.Error()))
+		return rows
+	}
 	seen := map[string]bool{}
-	for hash != "" && len(seen) < 50 {
-		if seen[hash] || len(hash) != 64 || strings.Trim(hash, "0123456789abcdefABCDEF") != "" {
-			break
+	pending := []string{r.Status.Head}
+	for len(pending) > 0 && len(seen) < 50 {
+		hash := pending[0]
+		pending = pending[1:]
+		if hash == "" || seen[hash] || len(hash) != 64 || strings.Trim(hash, "0123456789abcdef") != "" {
+			continue
 		}
 		seen[hash] = true
-		data, err := os.ReadFile(filepath.Join(r.Path, ".p2pgit", "commit_"+hash+".json"))
+		commitPath := filepath.Join(r.Path, ".p2pgit", "commit_"+hash+".json")
+		if info, err := os.Lstat(commitPath); err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			rows.Add(caption("Histórico anterior indisponível nesta máquina."))
+			continue
+		}
+		data, err := os.ReadFile(commitPath)
 		if err != nil {
 			rows.Add(caption("Histórico anterior indisponível nesta máquina."))
-			break
+			continue
 		}
 		var c commitRecord
 		if json.Unmarshal(data, &c) != nil {
-			break
+			rows.Add(caption("Objeto de commit corrompido ou não verificado."))
+			continue
 		}
 		dot := canvas.NewCircle(green)
-		rows.Add(container.NewBorder(nil, nil, container.NewCenter(fixed(12, 12, dot)), nil, container.NewVBox(title(short(hash)+"  "+c.Message, 15, ink), canvas.NewText(time.Unix(c.Timestamp, 0).Format("02 jan 2006 · 15:04")+" · "+short(c.Author), muted))))
-		hash = c.Parent
+		kind := ""
+		if len(c.MergeParents) > 0 {
+			kind = " · merge"
+		}
+		rows.Add(container.NewBorder(nil, nil, container.NewCenter(fixed(12, 12, dot)), nil, container.NewVBox(title(short(hash)+"  "+c.Message+kind, 15, ink), canvas.NewText(time.Unix(c.Timestamp, 0).Format("02 jan 2006 · 15:04")+" · "+short(c.Author), muted))))
+		if c.Parent != "" {
+			pending = append(pending, c.Parent)
+		}
+		pending = append(pending, c.MergeParents...)
 	}
 	if len(seen) == 0 {
 		rows.Add(caption("Este repositório ainda não tem commits."))

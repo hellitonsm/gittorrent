@@ -9,8 +9,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type backend struct{ binary string }
@@ -25,11 +27,12 @@ type repoStatus struct {
 	Upstream string `json:"upstream"`
 }
 type commitRecord struct {
-	Parent    string            `json:"parent_hash"`
-	Message   string            `json:"message"`
-	Timestamp int64             `json:"timestamp"`
-	Files     map[string]string `json:"files"`
-	Author    string            `json:"author_pubkey"`
+	Parent       string            `json:"parent_hash"`
+	MergeParents []string          `json:"merge_parents"`
+	Message      string            `json:"message"`
+	Timestamp    int64             `json:"timestamp"`
+	Files        map[string]string `json:"files"`
+	Author       string            `json:"author_pubkey"`
 }
 type repository struct {
 	Path   string
@@ -109,10 +112,26 @@ func (b backend) load(ctx context.Context, path string) (repository, error) {
 	}
 	if r.Status.Head != "" {
 		// The hash is used as a filename. Reject corrupt metadata before joining paths.
-		if len(r.Status.Head) != 64 || strings.Trim(r.Status.Head, "0123456789abcdefABCDEF") != "" {
+		if len(r.Status.Head) != 64 || strings.Trim(r.Status.Head, "0123456789abcdef") != "" {
 			return r, fmt.Errorf("HEAD inválido em %s", path)
 		}
-		data, err := os.ReadFile(filepath.Join(path, ".p2pgit", "commit_"+r.Status.Head+".json"))
+		// Revalidate via backend; do not trust data that could change after `status`.
+		if _, err := b.run(ctx, path, nil, "show", r.Status.Head); err != nil {
+			return r, err
+		}
+		if _, err := b.run(ctx, path, nil, "log"); err != nil {
+			return r, err
+		}
+		if _, err := b.run(ctx, path, nil, "verify", path, "--chain"); err != nil {
+			return r, err
+		}
+		commitPath := filepath.Join(path, ".p2pgit", "commit_"+r.Status.Head+".json")
+		if info, err := os.Lstat(commitPath); err != nil {
+			return r, err
+		} else if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			return r, fmt.Errorf("commit não é arquivo regular: %s", commitPath)
+		}
+		data, err := os.ReadFile(commitPath)
 		if err != nil {
 			return r, err
 		}
@@ -161,14 +180,72 @@ func (b backend) words(ctx context.Context, input []byte, command string) ([]byt
 	return []byte(response.Mnemonic), nil
 }
 
-func recoveryPayload(words, password []byte, encrypt bool) ([]byte, error) {
-	var protection *string
-	if encrypt {
-		value := string(password)
-		protection = &value
+// secretBytes implements json.Marshaler without converting secrets to string.
+type secretBytes []byte
+
+func (s secretBytes) MarshalJSON() ([]byte, error) {
+	return appendJSONString(nil, s), nil
+}
+
+func appendJSONString(dst, src []byte) []byte {
+	dst = append(dst, '"')
+	for len(src) > 0 {
+		r, size := utf8.DecodeRune(src)
+		if r == utf8.RuneError && size == 1 {
+			dst = append(dst, `\ufffd`...)
+			src = src[size:]
+			continue
+		}
+		switch r {
+		case '"', '\\':
+			dst = append(dst, '\\', byte(r))
+		case '\b':
+			dst = append(dst, `\b`...)
+		case '\f':
+			dst = append(dst, `\f`...)
+		case '\n':
+			dst = append(dst, `\n`...)
+		case '\r':
+			dst = append(dst, `\r`...)
+		case '\t':
+			dst = append(dst, `\t`...)
+		default:
+			if r < 0x20 {
+				dst = append(dst, `\u00`...)
+				dst = strconv.AppendUint(dst, uint64(r), 16)
+				if r < 0x10 {
+					// AppendUint emits one hex digit; JSON \u00 needs two.
+					// Rebuild the suffix with a leading zero.
+					dst = dst[:len(dst)-1]
+					dst = append(dst, '0', "0123456789abcdef"[r])
+				}
+			} else {
+				dst = append(dst, src[:size]...)
+			}
+		}
+		src = src[size:]
 	}
-	return json.Marshal(struct {
-		Mnemonic string  `json:"mnemonic"`
-		Password *string `json:"password"`
-	}{string(words), protection})
+	return append(dst, '"')
+}
+
+func recoveryPayload(words, password []byte, encrypt bool) ([]byte, error) {
+	var protection *secretBytes
+	if encrypt {
+		p := secretBytes(password)
+		protection = &p
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	err := enc.Encode(struct {
+		Mnemonic secretBytes  `json:"mnemonic"`
+		Password *secretBytes `json:"password"`
+	}{secretBytes(words), protection})
+	if err != nil {
+		clear(buf.Bytes())
+		return nil, err
+	}
+	out := append([]byte(nil), buf.Bytes()...)
+	clear(buf.Bytes())
+	return out, nil
 }

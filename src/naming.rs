@@ -148,7 +148,7 @@ struct RegistryState {
 }
 
 impl RegistryState {
-    fn new(store_path: PathBuf) -> Self {
+    const fn new(store_path: PathBuf) -> Self {
         Self { store_path }
     }
 
@@ -265,7 +265,7 @@ impl RegistryStore {
                     if self.records.len() >= MAX_NAMES {
                         bail!("o registry atingiu o limite de nomes");
                     }
-                    self.records.insert(key.clone(), record.clone());
+                    self.records.insert(key, record.clone());
                     self.save(path)?;
                     return Ok(RegistryResult::Registered { record });
                 };
@@ -392,7 +392,7 @@ impl RegistryStore {
                     "recovery_pubkey_hex": record.recovery_pubkey_hex,
                     "expected_version": expected_version,
                 });
-                let bytes = proof.clone();
+                let bytes = proof;
                 verify_operation_signature(
                     &existing.pubkey_hex,
                     nonce,
@@ -713,7 +713,7 @@ where
     tokio::pin!(shutdown);
     loop {
         let accepted = tokio::select! {
-            _ = &mut shutdown => break,
+            () = &mut shutdown => break,
             Some(_) = connections.join_next(), if !connections.is_empty() => continue,
             result = listener.accept() => match result {
                 Ok(accepted) => accepted,
@@ -1694,7 +1694,7 @@ mod tests {
         let dir = scratch();
         let path = dir.join("names.json");
         let state_a = RegistryState::new(path.clone());
-        let state_b = RegistryState::new(path.clone());
+        let state_b = RegistryState::new(path);
         let owner = RepoIdentity::generate(None);
         let original_recovery = RepoIdentity::generate(None);
         let (nonce, reserve) = signed_reservation(&owner, &original_recovery, "race");

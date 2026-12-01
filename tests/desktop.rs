@@ -238,7 +238,7 @@ fn mnemonic_restores_existing_signer_and_exports_private_backups() {
     )
     .status
     .success());
-    for password in ["".to_string(), "senha\n".to_string(), "x".repeat(4097)] {
+    for password in [String::new(), "senha\n".to_string(), "x".repeat(4097)] {
         let unsupported = serde_json::json!({"mnemonic": phrase, "password": password}).to_string();
         assert!(!run(
             &invalid_home,

@@ -4,7 +4,7 @@ use serde::de::DeserializeOwned;
 #[cfg(not(windows))]
 use std::fs::OpenOptions;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(windows)]
@@ -38,6 +38,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         _ => Path::new("."),
     };
     fs::create_dir_all(parent)?;
+    // Reject symlinked parents/targets; `rename` never truncates a hardlinked target.
+    crate::safe_path::ensure_no_symlink(parent)?;
+    crate::safe_path::ensure_no_symlink(path)?;
 
     let file_name = path
         .file_name()
@@ -124,6 +127,29 @@ fn replace_file(tmp: &Path, path: &Path) -> io::Result<()> {
     }
 }
 
+/// Create a new secret file without ever replacing an existing path.
+pub fn write_noclobber(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        crate::safe_path::ensure_no_symlink(parent)?;
+    }
+    crate::safe_path::ensure_no_symlink(path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    let result = (|| -> anyhow::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        restrict_owner_readwrite_open_file(path, &file)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    result
+}
+
 /// Restricts key-file permissions on Unix and protects the DACL on Windows.
 pub fn restrict_owner_readwrite(path: &Path) -> anyhow::Result<()> {
     if path
@@ -198,10 +224,50 @@ pub fn restrict_service_config_directory(path: &Path) -> anyhow::Result<()> {
 }
 
 pub fn read_private_json<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
-    // `restrict_owner_readwrite` já rejeita symlink; a leitura logo em seguida
-    // minimiza a janela de troca (TOCTOU) entre checagem e abertura.
-    restrict_owner_readwrite(path)?;
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
+    // Open without following symlinks; read and restrict permissions on the same file.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("caminho sem nome de arquivo"))?;
+    let dir = crate::worktree::open_existing_root(parent)?
+        .ok_or_else(|| anyhow::anyhow!("diretório ausente: {}", parent.display()))?;
+    let mut options = cap_std::fs::OpenOptions::new();
+    use cap_fs_ext::OpenOptionsFollowExt;
+    options.read(true).follow(cap_fs_ext::FollowSymlinks::No);
+    let file = dir.open_with(file_name, &options)?.into_std();
+    restrict_owner_readwrite_open_file(path, &file)?;
+    const MAX_PRIVATE_JSON_BYTES: u64 = 8 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    file.take(MAX_PRIVATE_JSON_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PRIVATE_JSON_BYTES {
+        anyhow::bail!("arquivo privado excede {MAX_PRIVATE_JSON_BYTES} bytes");
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Restrict permissions on an already-open, no-follow file.
+pub fn restrict_owner_readwrite_open_file(path: &Path, file: &File) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perm = file.metadata()?.permissions();
+        perm.set_mode(0o600);
+        file.set_permissions(perm)?;
+    }
+    #[cfg(not(unix))]
+    {
+        #[cfg(windows)]
+        windows_acl::restrict_file(path)?;
+        #[cfg(not(windows))]
+        let _ = (path, file);
+    }
+    #[cfg(unix)]
+    let _ = path;
+    Ok(())
 }
 
 #[cfg(windows)]

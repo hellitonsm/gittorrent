@@ -15,39 +15,27 @@ use std::{
 };
 
 pub fn validate_relative_path(path: &str) -> anyhow::Result<()> {
-    for part in path.split('/') {
-        let lower = part.to_ascii_lowercase();
-        let stem = lower.split('.').next().unwrap_or_default().trim_end();
-        let reserved_device = matches!(stem, "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
-            || ["com", "lpt"].iter().any(|prefix| {
-                stem.strip_prefix(*prefix).is_some_and(|suffix| {
-                    matches!(suffix.as_bytes(), [b'1'..=b'9']) || matches!(suffix, "¹" | "²" | "³")
-                })
-            });
-        let dos_alias = cfg!(windows)
-            && stem.rsplit_once('~').is_some_and(|(_, suffix)| {
-                !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
-            });
-        anyhow::ensure!(
-            !part.is_empty()
-                && !part.ends_with(['.', ' '])
-                && !part
-                    .chars()
-                    .any(|c| c.is_control() || r#"\:<>"|?*"#.contains(c))
-                && !matches!(lower.as_str(), ".p2pgit" | ".git")
-                && !reserved_device
-                && !dos_alias,
-            "caminho inválido no repositório: {path:?}"
-        );
-    }
-    Ok(())
+    // Reuse the stricter canonical validator shared by protocol and filesystem writes.
+    crate::safe_path::validate_relative_path(path)
 }
 
 pub fn validate_commit_paths(commit: &Commit) -> anyhow::Result<()> {
     let files = validate_file_paths(commit.files.keys().map(String::as_str))?;
     validate_binary_paths(&commit.external_binaries)?;
+    let mut names = BTreeSet::new();
+    let mut mounts = BTreeSet::new();
     for dependency in &commit.linked_repos {
-        validate_relative_path(&dependency.mount_path)?;
+        dependency.validate()?;
+        anyhow::ensure!(
+            names.insert(dependency.name.to_lowercase()),
+            "name duplicado em .p2pdeps: {}",
+            dependency.name
+        );
+        anyhow::ensure!(
+            mounts.insert(dependency.mount_path.to_lowercase()),
+            "mount_path duplicado em .p2pdeps: {}",
+            dependency.mount_path
+        );
         let path = dependency.mount_path.to_lowercase();
         anyhow::ensure!(
             !files.contains(&path) && !parent_is_file(&path, &files),
@@ -60,6 +48,9 @@ pub fn validate_commit_paths(commit: &Commit) -> anyhow::Result<()> {
 
 pub fn validate_binary_paths(binaries: &[BinaryManifestEntry]) -> anyhow::Result<()> {
     validate_file_paths(binaries.iter().map(|binary| binary.file_path.as_str()))?;
+    for binary in binaries {
+        binary.validate()?;
+    }
     Ok(())
 }
 
@@ -113,8 +104,16 @@ pub fn open_existing_root(path: &Path) -> anyhow::Result<Option<Dir>> {
 }
 
 fn subdirectory(root: &Dir, path: &Path, create: bool) -> anyhow::Result<Option<Dir>> {
+    use std::path::Component;
     let mut current = root.try_clone()?;
-    for name in path {
+    for component in path.components() {
+        let name = match component {
+            Component::CurDir => continue,
+            Component::Normal(name) => name,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                anyhow::bail!("diretório inválido: {path:?}");
+            }
+        };
         current = match current.open_dir_nofollow(name) {
             Ok(next) => next,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {

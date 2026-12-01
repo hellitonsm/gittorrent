@@ -91,7 +91,7 @@ de manifests são aplicadas ao diretório de trabalho.
 
 As operações locais de escrita usam um lock de repositório. A aprovação prepara
 objetos, registro do merge, HEAD e arquivos antes de substituir os destinos;
-publica o HEAD por último. Isso não constitui uma transação global do filesystem:
+publica `.binary`, `.p2pdeps`, objetos e HEAD por último. Isso não constitui uma transação global do filesystem:
 um erro de disco durante a publicação pode exigir restaurar o diretório de
 trabalho, mantendo o HEAD anterior se a operação não o publicou.
 
@@ -116,7 +116,7 @@ antes do ponteiro mutável. Um checkout antigo publicado deliberadamente pelo
 dono recebe uma sequência nova; isso é diferente de reapresentar um anúncio
 antigo sem nova autorização.
 
-O clone começa pelo HEAD autenticado e segue os hashes assinados dos pais,
+O clone restaura `.binary`, `.p2pdeps`, objetos assinados e `origin.json`. Um `.json` local é aceito como commit único ou `CommitBundle`, validado integralmente; o clone resultante contém `.p2pgit`, `.p2pdeps`, `.binary`, `HEAD` e `origin.json` quando houver origem. O clone começa pelo HEAD autenticado e segue os hashes assinados dos pais,
 buscando `object:<hash>` entre identidades. A alternativa de leitura dos registros
 legados fixados também exige o hash e a assinatura. Não é removida a checagem
 de dono do HEAD. Ausência ou adulteração de qualquer ancestral aborta o clone.

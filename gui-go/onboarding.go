@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -133,7 +134,8 @@ func (w *onboarding) restoreWords() {
 func wordGrid(words []byte) (fyne.CanvasObject, []*widget.Label) {
 	grid := container.NewGridWithColumns(4)
 	labels := []*widget.Label{}
-	for i, word := range strings.Fields(string(words)) {
+	for i, word := range bytes.Fields(words) {
+		// Fyne labels require string; keep the source []byte and clear it when closing.
 		label := widget.NewLabel(fmt.Sprintf("%02d  %s", i+1, word))
 		label.TextStyle = fyne.TextStyle{Monospace: true}
 		labels = append(labels, label)

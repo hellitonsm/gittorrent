@@ -137,7 +137,9 @@ pub fn create_repository(out: &Path, base: Option<ForkBase>) -> anyhow::Result<(
             crate::write_commit_record(&root, &ancestor, &ancestor.compute_hash())?;
         }
         crate::write_commit_record(&root, &base.head, &base.head.compute_hash())?;
-        save_commit(&root, initial.as_ref().unwrap())?;
+        if let Some(initial) = initial.as_ref() {
+            save_commit(&root, initial)?;
+        }
         worktree::write_file(
             &root,
             Path::new(".p2pgit/upstream"),
