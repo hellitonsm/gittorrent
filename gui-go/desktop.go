@@ -386,7 +386,7 @@ func (d *desktop) commitGraph(r repository) fyne.CanvasObject {
 			rows.Add(caption("Histórico anterior indisponível nesta máquina."))
 			continue
 		}
-		data, err := os.ReadFile(commitPath)
+		data, err := readCommitFile(commitPath)
 		if err != nil {
 			rows.Add(caption("Histórico anterior indisponível nesta máquina."))
 			continue

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,9 +23,10 @@ type profileStatus struct {
 	Path      string `json:"path"`
 }
 type repoStatus struct {
-	Address  string `json:"address"`
-	Head     string `json:"head"`
-	Upstream string `json:"upstream"`
+	Address        string `json:"address"`
+	Head           string `json:"head"`
+	Upstream       string `json:"upstream"`
+	OriginVerified bool   `json:"origin_verified"`
 }
 type commitRecord struct {
 	Parent       string            `json:"parent_hash"`
@@ -131,7 +133,7 @@ func (b backend) load(ctx context.Context, path string) (repository, error) {
 		} else if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
 			return r, fmt.Errorf("commit não é arquivo regular: %s", commitPath)
 		}
-		data, err := os.ReadFile(commitPath)
+		data, err := readCommitFile(commitPath)
 		if err != nil {
 			return r, err
 		}
@@ -140,6 +142,27 @@ func (b backend) load(ctx context.Context, path string) (repository, error) {
 		}
 	}
 	return r, nil
+}
+
+func readCommitFile(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("commit não é arquivo regular: %s", path)
+	}
+	file, err := openFileNoFollow(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	if opened, err := file.Stat(); err != nil {
+		return nil, err
+	} else if !opened.Mode().IsRegular() {
+		return nil, fmt.Errorf("commit abriu arquivo não regular: %s", path)
+	}
+	return io.ReadAll(file)
 }
 
 func short(hash string) string {

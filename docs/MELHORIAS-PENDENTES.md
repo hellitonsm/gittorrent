@@ -18,14 +18,15 @@ concretas; **parcial/pendente** continua sem conclusão ou testes suficientes.
   e `read_bundle` no-follow e limitados; `read_head` valida hash; `read_signer`
   valida identidade; `Commands::Status` valida segredo; `generate_recovery_key`
   no-clobber; `persist_server_update`, `lock_recovery`, `atomic_write` endurecidos;
-  `RepoIdentity::from_seed` zera `seed`. **`RepoIdentity` ainda deriva `Serialize`
+  `RepoIdentity::from_seed` zera `seed`. `read_private_json` no Unix rejeita hardlinks (`nlink == 1`).
+  **`RepoIdentity` ainda deriva `Serialize`
   e contém `private_key_hex`; não há separação `RepoSigningKey`/`RepoIdentity`.**
 - `BinaryManifestEntry` valida hashes, caminho, descrição e duplicatas;
   `LinkedRepository` valida campos, pin lowercase 64 hex e duplicatas;
   `check-binary --expected-sha256`; `fetch-binaries` retorna erro `failed` e
   `--strict` para `skipped`.
 - GUI Go `commitRecord.MergeParents`, `commitGraph`, `show`, `log`, `verify --chain`,
-  `merge_parents`, `origin_verified`? `repoStatus` **não** expõe `origin_verified`;
+  `merge_parents`, `origin_verified`, `repoStatus.OriginVerified`;
   `recoveryPayload` `[]byte` + `json.Encoder` + `secretBytes`, `wordGrid` `[]byte`,
   `clear`. **Fyne/`string`/`json` internos não são totalmente limpáveis.**
 - `main.rs` `merge_auxiliary`, `is_ancestor`, `is_hex64`, `#[allow(dead_code)]`
@@ -92,8 +93,8 @@ no-follow `OpenOptionsFollowExt`, `read_existing_file`, `read_private_json`,
 `read_manifest`, `read_bundle`, `atomic_write`, `worktree::StagedFile`, `cap-std`,
 rename atômico, `sync_all`, `canonical_address`, `provenance::address_key`.
 **Pendente:** sem eliminação completa de TOCTOU; `atomic_write` não cap-std;
-Windows ACL por caminho; hardlink `read_private_json` não rejeitado; `apply_files`
-não rejeita hardlink explicitamente; `ensure_no_symlink` check+act. **Parcial.**
+Windows ACL por caminho; `apply_files`
+não rejeita hardlink para leitura em `read_existing_file`; `ensure_no_symlink` check+act. **Parcial.**
 
 ### 5. `fsutil`, manifests, segredos
 
@@ -107,7 +108,7 @@ não rejeita hardlink explicitamente; `ensure_no_symlink` check+act. **Parcial.*
 `atomic_write_secure` não existem; **`RepoIdentity: Serialize` + `private_key_hex`**;
 não `RepoSigningKey` type-level; não `Secret`; `private_key_hex` não `Zeroizing`;
 Windows `restrict_file` por caminho; `restrict_owner_readwrite` por caminho;
-não todos `read_*` usam no-follow + limite. **Parcial.**
+não todos `read_*` usam no-follow + limite; hardlink é rejeitado em `read_private_json` no Unix. **Parcial.**
 
 ---
 
@@ -164,9 +165,10 @@ root completo; sem backups crash-safe; rollback best-effort; diretórios vazios;
 **Implementado:** `commitRecord.MergeParents`, `merge_parents`, `commitGraph`,
 `show`, `log`, `backend verify --chain`, `backend.load`, `provenance::load_graph`
 via backend `verify`, `os.Lstat`, lowercase 64, merge rendering.
-**Pendente:** `repoStatus` não expõe `origin_verified`; Go não chama `provenance`
-diretamente; TOCTOU entre `verify` e leitura; sem `O_NOFOLLOW` Go; testes merge/
-corrupt/symlink/incomplete pendentes. **Parcial.**
+**Implementado:** `repoStatus.OriginVerified`, `readCommitFile`, Unix `O_NOFOLLOW`.
+**Pendente:** Go não chama `provenance` diretamente; TOCTOU entre `verify` e
+leitura; Windows sem equivalente portável a `O_NOFOLLOW`; testes merge/corrupt/
+symlink/incomplete pendentes. **Parcial.**
 
 ### 12. Segredos GUI Go
 

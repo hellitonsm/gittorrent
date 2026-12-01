@@ -253,8 +253,13 @@ pub fn read_private_json<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> 
 pub fn restrict_owner_readwrite_open_file(path: &Path, file: &File) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = file.metadata()?.permissions();
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let metadata = file.metadata()?;
+        anyhow::ensure!(
+            metadata.nlink() == 1,
+            "arquivo restrito não pode ser hardlink: rejeitando múltiplos links"
+        );
+        let mut perm = metadata.permissions();
         perm.set_mode(0o600);
         file.set_permissions(perm)?;
     }
@@ -562,6 +567,18 @@ mod tests {
                 0o600
             );
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_private_json_rejects_hardlinked_secrets() {
+        let dir = scratch();
+        let original = dir.join("original.json");
+        let linked = dir.join("identity.json");
+        fs::write(&original, serde_json::to_vec("secret").unwrap()).unwrap();
+        fs::hard_link(&original, &linked).unwrap();
+        assert!(read_private_json::<String>(&linked).is_err());
         let _ = fs::remove_dir_all(dir);
     }
 
