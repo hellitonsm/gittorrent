@@ -138,9 +138,14 @@ pub fn write_noclobber(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         .create_new(true)
         .open(path)?;
     let result = (|| -> anyhow::Result<()> {
+        // Restrict the newly-created inode BEFORE writing any secret material.
+        restrict_permissions_open_file(path, &file)?;
+        ensure_not_hardlink(&file)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        restrict_owner_readwrite_open_file(path, &file)?;
+        // A concurrent hardlink must not bypass the permission restriction.
+        restrict_permissions_open_file(path, &file)?;
+        ensure_not_hardlink(&file)?;
         Ok(())
     })();
     if result.is_err() {
@@ -164,7 +169,15 @@ pub fn restrict_owner_readwrite(path: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perm = fs::symlink_metadata(path)?.permissions();
+        let metadata = fs::symlink_metadata(path)?;
+        {
+            use std::os::unix::fs::MetadataExt;
+            anyhow::ensure!(
+                metadata.nlink() == 1,
+                "arquivo restrito não pode ser hardlink: rejeitando múltiplos links"
+            );
+        }
+        let mut perm = metadata.permissions();
         perm.set_mode(0o600);
         fs::set_permissions(path, perm)?;
     }
@@ -251,15 +264,17 @@ pub fn read_private_json<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> 
 
 /// Restrict permissions on an already-open, no-follow file.
 pub fn restrict_owner_readwrite_open_file(path: &Path, file: &File) -> anyhow::Result<()> {
+    // Existing hardlinks are rejected BEFORE any permission changes.
+    ensure_not_hardlink(file)?;
+    restrict_permissions_open_file(path, file)
+}
+
+/// Apply owner-only permissions to an open file without changing link count semantics.
+pub fn restrict_permissions_open_file(path: &Path, file: &File) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let metadata = file.metadata()?;
-        anyhow::ensure!(
-            metadata.nlink() == 1,
-            "arquivo restrito não pode ser hardlink: rejeitando múltiplos links"
-        );
-        let mut perm = metadata.permissions();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perm = file.metadata()?.permissions();
         perm.set_mode(0o600);
         file.set_permissions(perm)?;
     }
@@ -272,6 +287,20 @@ pub fn restrict_owner_readwrite_open_file(path: &Path, file: &File) -> anyhow::R
     }
     #[cfg(unix)]
     let _ = path;
+    Ok(())
+}
+
+fn ensure_not_hardlink(file: &File) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(
+            file.metadata()?.nlink() == 1,
+            "arquivo restrito não pode ser hardlink: rejeitando múltiplos links"
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = file;
     Ok(())
 }
 
@@ -567,6 +596,29 @@ mod tests {
                 0o600
             );
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_existing_hardlink_before_changing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch();
+        let original = dir.join("original");
+        let linked = dir.join("linked");
+        fs::write(&original, b"secret").unwrap();
+        fs::hard_link(&original, &linked).unwrap();
+        fs::set_permissions(&original, fs::Permissions::from_mode(0o666)).unwrap();
+        let file = fs::OpenOptions::new().read(true).open(&linked).unwrap();
+        assert!(restrict_owner_readwrite_open_file(&linked, &file).is_err());
+        assert_eq!(
+            fs::metadata(&original).unwrap().permissions().mode() & 0o777,
+            0o666
+        );
+        assert_eq!(
+            fs::metadata(&linked).unwrap().permissions().mode() & 0o777,
+            0o666
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
