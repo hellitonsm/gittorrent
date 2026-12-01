@@ -1,6 +1,6 @@
 use data_encoding::BASE32_NOPAD;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use rand::rngs::OsRng;
+use rand::rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -40,7 +40,7 @@ impl fmt::Debug for RepoIdentity {
 impl RepoIdentity {
     /// Cria um novo par de chaves e gera o endereço estilo Tor.
     pub fn generate(alias: Option<String>) -> Self {
-        let mut csprng = OsRng;
+        let mut csprng = rng();
         let signing_key = SigningKey::generate(&mut csprng);
         let verifying_key = signing_key.verifying_key();
 

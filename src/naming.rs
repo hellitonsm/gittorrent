@@ -6,7 +6,7 @@ use crate::network::AliasRecord;
 use anyhow::{anyhow, bail, Context};
 use ed25519_dalek::VerifyingKey;
 use fs2::FileExt;
-use rand::{rngs::OsRng, RngCore};
+use rand::{rng, Rng};
 use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -542,7 +542,7 @@ fn validate_record(record: &AliasRecord) -> anyhow::Result<()> {
 
 fn new_nonce() -> String {
     let mut bytes = [0_u8; 32];
-    OsRng.fill_bytes(&mut bytes);
+    rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
 
@@ -1339,7 +1339,7 @@ mod tests {
     use rcgen::{CertificateParams, KeyPair, SanType};
     fn scratch() -> PathBuf {
         let mut nonce = [0; 16];
-        OsRng.fill_bytes(&mut nonce);
+        rng().fill_bytes(&mut nonce);
         let path = std::env::temp_dir().join(format!(
             "p2pgit-names-{}-{}",
             std::process::id(),
