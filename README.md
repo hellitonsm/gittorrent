@@ -13,7 +13,7 @@ correções aplicadas e limites de confiança.
 
 ## Requisitos
 
-- Rust 1.85+ (testado com 1.95; `rust-version` declara o MSRV)
+- Rust 1.89+ (`rust-version` declara o MSRV)
 - O transporte DHT real é opcional (feature `network`)
 
 ## Build

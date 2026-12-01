@@ -44,7 +44,7 @@ const GET_ATTEMPTS: u32 = 5;
 /// A PR can carry a bounded graph; individual commit objects remain <= 2 MiB.
 const MAX_RECORD_BYTES: usize = crate::provenance::MAX_PROOF_BYTES + 16 * 1024;
 /// TTL dos registros (padrão do libp2p é 36 h — curto demais para commits).
-const RECORD_TTL: Duration = Duration::from_hours(720);
+const RECORD_TTL: Duration = Duration::from_secs(720 * 60 * 60);
 
 #[derive(Debug)]
 struct BehaviourError(String);

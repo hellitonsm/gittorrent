@@ -19,23 +19,23 @@ jobs:
       - name: fmt
         run: cargo fmt --all --check
       - name: test
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
       - name: test (all features)
-        run: cargo test --all-features --all-targets
+        run: cargo test --locked --all-features --all-targets
       - name: test (network)
-        run: cargo test --features network
+        run: cargo test --locked --features network
       - name: check (network)
-        run: cargo check --features network --tests
+        run: cargo check --locked --features network --tests
       - name: clippy
-        run: cargo clippy --all-targets --all-features
+        run: cargo clippy --locked --all-targets --all-features
 
   msrv:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85.0
-      - name: check (MSRV 1.85)
-        run: cargo check --all-targets --all-features
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - name: check (MSRV 1.89)
+        run: cargo check --locked --all-targets --all-features
 
   go-gui:
     runs-on: ubuntu-latest
@@ -44,6 +44,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.22'
+      - name: Install Linux GUI dependencies
+        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev xorg-dev
       - name: gofmt
         working-directory: gui-go
         run: test -z "$(gofmt -l .)"
@@ -61,8 +63,6 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - name: resolve dependency graph
-        run: cargo generate-lockfile
       - name: cargo audit
         uses: rustsec/audit-check@v2.0.0
         with:

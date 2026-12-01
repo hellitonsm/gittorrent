@@ -2,7 +2,7 @@
 name = "git_torrent"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Git descentralizado sobre Torrent/DHT em Rust (MVP)"
 
 [dependencies]

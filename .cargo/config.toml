@@ -1,0 +1,8 @@
+# The CLI's async command dispatcher exceeds the default 1 MiB Windows stack
+# in debug builds. Set the executable stack size, including for child processes
+# spawned by integration tests.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "link-arg=/STACK:8388608"]
+
+[target.'cfg(all(windows, target_env = "gnu"))']
+rustflags = ["-C", "link-arg=-Wl,--stack,8388608"]
