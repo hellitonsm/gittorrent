@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub const MAX_COMMIT_SIZE_BYTES: usize = 512 * 1024; // 512 KB exatos
+pub const MAX_COMMIT_SIZE_BYTES: usize = crate::config::MAX_COMMIT_SIZE_BYTES; // 512 KB exatos
 
 /// Arquivo de padrões de exclusão da varredura (sintaxe gitignore simples).
 const IGNORE_FILE: &str = ".p2pgitignore";
@@ -67,6 +67,15 @@ pub struct PullRequest {
     pub signature: String,
 }
 
+fn is_hex64(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Formato do `pr_id`: os 16 primeiros hex do hash do fork.
+pub(crate) fn is_pr_id(value: &str) -> bool {
+    value.len() == 16 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl PullRequest {
     /// Payload canônico que é assinado pela chave privada do fork.
     fn payload(&self) -> String {
@@ -89,6 +98,12 @@ impl PullRequest {
         fork_head_hash: String,
         base_commit_hash: Option<String>,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            fork_head_hash == proposed_commit.compute_hash(),
+            "fork_head_hash ({}) não corresponde ao hash do commit proposto ({})",
+            fork_head_hash,
+            proposed_commit.compute_hash()
+        );
         let pr_id: String = fork_head_hash.chars().take(16).collect();
         let mut pr = Self {
             pr_id,
@@ -108,6 +123,26 @@ impl PullRequest {
     /// de terceiros como se fosse trabalho do fork).
     pub fn is_valid(&self) -> bool {
         self.fork_author_pubkey == self.proposed_commit.author_pubkey
+            && self.proposed_commit.is_signature_valid()
+            && self.pr_id == self.fork_head_hash.chars().take(16).collect::<String>()
+            && is_hex64(&self.fork_head_hash)
+            && self.fork_head_hash == self.proposed_commit.compute_hash()
+            && self.base_commit_hash.as_ref().is_none_or(|h| is_hex64(h))
+            && self
+                .proposed_commit
+                .files
+                .keys()
+                .all(|p| crate::safe_path::validate_relative_path(p).is_ok())
+            && self
+                .proposed_commit
+                .external_binaries
+                .iter()
+                .all(|b| crate::safe_path::validate_relative_path(&b.file_path).is_ok())
+            && self
+                .proposed_commit
+                .linked_repos
+                .iter()
+                .all(|d| crate::safe_path::validate_relative_path(&d.mount_path).is_ok())
             && RepoIdentity::verify_signature(
                 &self.fork_author_pubkey,
                 self.payload().as_bytes(),
@@ -133,6 +168,8 @@ impl Commit {
             .as_secs();
 
         for (path, content) in &files {
+            crate::safe_path::validate_relative_path(path)
+                .map_err(|e| anyhow::anyhow!("caminho de arquivo inseguro no commit: {e}"))?;
             total_size += content.len();
 
             // 1. Verifica limite de 512 KB.
@@ -161,6 +198,15 @@ impl Commit {
                     }
                 }
             }
+        }
+
+        for bin in &external_binaries {
+            crate::safe_path::validate_relative_path(&bin.file_path)
+                .map_err(|e| anyhow::anyhow!("file_path inseguro em .binary: {e}"))?;
+        }
+        for dep in &linked_repos {
+            crate::safe_path::validate_relative_path(&dep.mount_path)
+                .map_err(|e| anyhow::anyhow!("mount_path inseguro em .p2pdeps: {e}"))?;
         }
 
         let mut commit = Self {
@@ -251,9 +297,14 @@ pub fn verify_sha256(content: &[u8], expected_hex: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Magnet URI BitTorrent a partir de um infohash (`urn:btih:<infohash>`).
-pub fn magnet_from_infohash(infohash: &str, file_name: &str) -> String {
-    format!("magnet:?xt=urn:btih:{}&dn={}", infohash, file_name)
+/// Magnet URI BitTorrent a partir de um infohash v1 (`urn:btih:<40-hex>`).
+/// Não inclui `dn`, evitando injeção de parâmetros no link.
+pub fn magnet_from_infohash(infohash: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        infohash.len() == 40 && infohash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "torrent_infohash deve ter 40 caracteres hexadecimais"
+    );
+    Ok(format!("magnet:?xt=urn:btih:{infohash}"))
 }
 
 /// Varre o diretório recursivamente e coleta todos os arquivos de texto puro.
@@ -264,7 +315,7 @@ pub fn magnet_from_infohash(infohash: &str, file_name: &str) -> String {
 /// não-UTF8 abortam o commit com instrução para movê-los ao `.binary`.
 pub fn collect_files(root: &Path) -> anyhow::Result<BTreeMap<String, String>> {
     let patterns = load_ignore_patterns(root);
-    let manifest = load_manifest_paths(root);
+    let manifest = load_manifest_paths(root)?;
     let mut files = BTreeMap::new();
     walk_tree(root, root, &patterns, &manifest, &mut files)?;
     Ok(files)
@@ -272,16 +323,24 @@ pub fn collect_files(root: &Path) -> anyhow::Result<BTreeMap<String, String>> {
 
 /// Caminhos (`file_path`) listados no manifesto `.binary`, para que a
 /// varredura não tente embutir binários no commit de código puro.
-fn load_manifest_paths(root: &Path) -> Vec<String> {
-    let Ok(raw) = std::fs::read_to_string(root.join(".binary")) else {
-        return Vec::new();
+fn load_manifest_paths(root: &Path) -> anyhow::Result<Vec<String>> {
+    let path = root.join(".binary");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
     };
-    let Ok(entries) = serde_json::from_str::<Vec<BinaryManifestEntry>>(&raw) else {
-        return Vec::new();
-    };
+    let entries = serde_json::from_str::<Vec<BinaryManifestEntry>>(&raw)
+        .map_err(|e| anyhow::anyhow!(".binary inválido em {}: {}", path.display(), e))?;
     entries
         .into_iter()
-        .map(|e| e.file_path.trim_start_matches("./").replace('\\', "/"))
+        .map(|e| {
+            // Normaliza antes de validar: entradas legítimas podem ter sido
+            // gravadas como `./x` ou `dir\arquivo` em versões antigas.
+            let normalized = e.file_path.trim_start_matches("./").replace('\\', "/");
+            crate::safe_path::validate_relative_path(&normalized)?;
+            Ok(normalized)
+        })
         .collect()
 }
 
@@ -343,18 +402,25 @@ fn walk_tree(
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
+        let file_type = entry.file_type()?;
 
-        if path.is_dir() {
+        // Não siga symlinks: podem apontar para fora da raiz ou formar ciclos.
+        if file_type.is_symlink() {
+            continue;
+        }
+
+        if file_type.is_dir() {
             let skipped = SKIP_DIRS.contains(&name.as_str())
                 || name.starts_with('.')
                 || patterns.iter().any(|p| matches_ignore(p, &rel));
             if !skipped {
                 walk_tree(base, &path, patterns, manifest_paths, out)?;
             }
-        } else if name == IGNORE_FILE
-            || (!name.starts_with('.')
-                && !patterns.iter().any(|p| matches_ignore(p, &rel))
-                && !manifest_paths.iter().any(|p| p == &rel))
+        } else if file_type.is_file()
+            && (name == IGNORE_FILE
+                || (!name.starts_with('.')
+                    && !patterns.iter().any(|p| matches_ignore(p, &rel))
+                    && !manifest_paths.iter().any(|p| p == &rel)))
         {
             let bytes = std::fs::read(&path)?;
             let content = String::from_utf8(bytes).map_err(|_| {
@@ -598,17 +664,18 @@ mod tests {
 
     #[test]
     fn magnet_link_is_well_formed() {
-        let magnet = magnet_from_infohash(
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "assets/textura.png",
-        );
-        assert!(magnet.starts_with("magnet:?xt=urn:btih:aaaa"));
-        assert!(magnet.contains("dn=assets/textura.png"));
-
+        let magnet = magnet_from_infohash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
         assert_eq!(
-            magnet_from_infohash("bbbb", "img.png"),
-            "magnet:?xt=urn:btih:bbbb&dn=img.png"
+            magnet,
+            "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         );
+
+        // Infohash curto/não-hex é rejeitado (não vira link quebrado).
+        assert!(magnet_from_infohash("bbbb").is_err());
+        assert!(magnet_from_infohash("not-hex").is_err());
+        assert!(magnet_from_infohash(&format!("{}b", "a".repeat(40))).is_err());
+        // Sem `dn=`: nada do nome de arquivo entra no link.
+        assert!(!magnet.contains("dn="));
     }
 
     #[test]

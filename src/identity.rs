@@ -1,11 +1,10 @@
 use data_encoding::BASE32_NOPAD;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-
-#[cfg(test)]
-use zeroize::ZeroizeOnDrop;
+use std::fmt;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// CHECKSUM_DOMAIN para derivação do endereço estilo Tor.
 const CHECKSUM_DOMAIN: &[u8] = b".p2pgit checksum";
@@ -15,13 +14,27 @@ const CHECKSUM_DOMAIN: &[u8] = b".p2pgit checksum";
 #[cfg(test)]
 pub struct SigningKeyBytes(pub [u8; 32]);
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Clone, ZeroizeOnDrop)]
 pub struct RepoIdentity {
     pub public_key_hex: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub private_key_hex: Option<String>, // None se for apenas um clone de terceiros
     pub onion_like_address: String,
     pub alias: Option<String>,
+}
+
+impl fmt::Debug for RepoIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RepoIdentity")
+            .field("public_key_hex", &self.public_key_hex)
+            .field(
+                "private_key_hex",
+                &self.private_key_hex.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("onion_like_address", &self.onion_like_address)
+            .field("alias", &self.alias)
+            .finish()
+    }
 }
 
 impl RepoIdentity {
@@ -32,11 +45,13 @@ impl RepoIdentity {
         let verifying_key = signing_key.verifying_key();
 
         let address = Self::derive_tor_address(&verifying_key);
-        let priv_bytes = signing_key.to_bytes();
+        let mut priv_bytes = signing_key.to_bytes();
+        let private_key_hex = hex::encode(priv_bytes);
+        priv_bytes.zeroize();
 
         Self {
             public_key_hex: hex::encode(verifying_key.to_bytes()),
-            private_key_hex: Some(hex::encode(priv_bytes)),
+            private_key_hex: Some(private_key_hex),
             onion_like_address: address,
             alias,
         }
@@ -106,8 +121,12 @@ impl RepoIdentity {
             anyhow::bail!("Checksum do endereço não confere");
         }
 
-        VerifyingKey::from_bytes(&pub_arr)
-            .map_err(|e| anyhow::anyhow!("Chave pública inválida: {}", e))
+        let key = VerifyingKey::from_bytes(&pub_arr)
+            .map_err(|e| anyhow::anyhow!("Chave pública inválida: {}", e))?;
+        if key.is_weak() {
+            anyhow::bail!("Chave pública fraca (ordem pequena) não é permitida");
+        }
+        Ok(key)
     }
 
     /// Assina o hash de um commit (apenas quem tem a chave privada consegue).
@@ -116,11 +135,13 @@ impl RepoIdentity {
             anyhow::anyhow!("Chave privada ausente! Você só pode criar um Fork ou PR.")
         })?;
 
-        let priv_bytes: [u8; 32] = hex::decode(priv_hex)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("Tamanho de chave inválido"))?;
+        let decoded = Zeroizing::new(hex::decode(priv_hex)?);
+        let priv_bytes = Zeroizing::new(
+            <[u8; 32]>::try_from(decoded.as_slice())
+                .map_err(|_| anyhow::anyhow!("Tamanho de chave inválido"))?,
+        );
 
-        let signing_key = SigningKey::from_bytes(&priv_bytes);
+        let signing_key = SigningKey::from_bytes(&*priv_bytes);
         let signature: Signature = signing_key.sign(data);
         Ok(hex::encode(signature.to_bytes()))
     }
@@ -145,7 +166,11 @@ impl RepoIdentity {
         };
         let signature = Signature::from_bytes(&sig_arr);
 
-        verifying_key.verify(data, &signature).is_ok()
+        if verifying_key.is_weak() {
+            return false;
+        }
+
+        verifying_key.verify_strict(data, &signature).is_ok()
     }
 }
 

@@ -506,6 +506,14 @@ impl P2pNode {
                         },
                     )))) if id == qid => match result {
                         kad::QueryResult::GetRecord(Ok(kad::GetRecordOk::FoundRecord(r))) => {
+                            // Limite imposto também no recebimento: um par hostil
+                            // pode responder acima do teto que respeitamos no put.
+                            anyhow::ensure!(
+                                r.record.value.len() <= MAX_RECORD_BYTES,
+                                "registro '{}' recebido excede {} bytes",
+                                key,
+                                MAX_RECORD_BYTES
+                            );
                             return Ok(Some(r.record.value));
                         }
                         kad::QueryResult::GetRecord(Ok(
@@ -610,8 +618,10 @@ pub fn parse_relays(list: &[String]) -> anyhow::Result<Vec<Multiaddr>> {
 
 /// Bootstrap padrão: `~/.p2pgit/bootstrap.txt` (um multiaddr por linha).
 pub fn default_bootstrap() -> Vec<String> {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let path = std::path::Path::new(&home)
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .unwrap_or_default();
+    let path = std::path::PathBuf::from(home)
         .join(".p2pgit")
         .join("bootstrap.txt");
     let Ok(raw) = std::fs::read_to_string(&path) else {
@@ -664,8 +674,45 @@ async fn resolve_address(node: &mut P2pNode, target: &str) -> anyhow::Result<Str
         envelope.is_valid(),
         "registro de alias '{key}' com assinatura inválida"
     );
+    remember_alias_seq(&key, envelope.seq)?;
     println!("Alias '{key}' -> {}", envelope.record.target_address);
     Ok(envelope.record.target_address)
+}
+
+/// Persiste `AliasEnvelope.seq` por chave e rejeita rollback.
+fn remember_alias_seq(key: &str, seq: u64) -> anyhow::Result<()> {
+    use fs2::FileExt;
+    use std::fs::OpenOptions;
+
+    let dir = std::path::Path::new(".p2pgit");
+    // Sem estado local não há o que proteger — e não criamos diretório de
+    // estado em diretório de trabalho arbitrário só por resolver um alias.
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    crate::safe_path::ensure_no_symlink(dir)?;
+    crate::fsutil::restrict_directory(dir)?;
+    crate::safe_path::ensure_no_symlink(dir)?;
+    let path = dir.join("alias-seq.json");
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("alias-seq.lock"))?;
+    lock.lock_exclusive()?;
+
+    let mut seqs: std::collections::BTreeMap<String, u64> = match std::fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str(&raw)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(previous) = seqs.get(key) {
+        anyhow::ensure!(seq >= *previous, "seq regressivo para alias '{key}'");
+    }
+    seqs.insert(key.to_string(), seq);
+    crate::fsutil::atomic_write(&path, serde_json::to_vec_pretty(&seqs)?.as_slice())?;
+    Ok(())
 }
 
 /// Resolve endereço/alias na DHT e baixa o HEAD + histórico disponível.
@@ -772,13 +819,35 @@ pub fn pr_index_key(target: &str) -> String {
     format!("{}#prs", target)
 }
 
+/// Teto de entradas no índice de PRs: limita o custo de listagem e o tamanho
+/// da resposta de um registro envenenado.
+const MAX_PR_INDEX_ENTRIES: usize = 256;
+
+/// Faz o parse do índice de PRs vindo da DHT.
+///
+/// JSON inválido é tratado como envenenamento (erro explícito, nunca `default`,
+/// que apagaria as entradas legítimas na próxima escrita). IDs com formato
+/// inválido são descartados — `pr_id` é sempre 16 hex (prefixo do fork hash).
+fn parse_pr_index(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
+    let mut index: Vec<String> = serde_json::from_slice(bytes)
+        .map_err(|e| anyhow!("índice de PRs corrompido na DHT: {e}"))?;
+    let before = index.len();
+    index.truncate(MAX_PR_INDEX_ENTRIES);
+    if index.len() != before {
+        eprintln!("[pr] índice de PRs truncado em {MAX_PR_INDEX_ENTRIES} entradas");
+    }
+    index.retain(|p| crate::repo::is_pr_id(p));
+    Ok(index)
+}
+
 /// Adiciona `pr_id` ao índice de PRs do alvo (união, com verificação e
 /// retry para tolerar escritas concorrentes de forks diferentes).
 async fn append_pr_index(node: &mut P2pNode, target: &str, pr_id: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(crate::repo::is_pr_id(pr_id), "pr_id inválido: {pr_id}");
     let key = pr_index_key(target);
     for _ in 0..6 {
         let current: Vec<String> = match node.get_record(&key).await? {
-            Some(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Some(bytes) => parse_pr_index(&bytes)?,
             None => Vec::new(),
         };
         if current.iter().any(|p| p == pr_id) {
@@ -790,11 +859,10 @@ async fn append_pr_index(node: &mut P2pNode, target: &str, pr_id: &str) -> anyho
         node.put_record(&key, serde_json::to_vec(&updated)?).await?;
 
         // Confirma a leitura: outra escrita concorrente pode ter sobrescrito.
-        let after: Vec<String> = node
-            .get_record(&key)
-            .await?
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let after: Vec<String> = match node.get_record(&key).await? {
+            Some(bytes) => parse_pr_index(&bytes)?,
+            None => Vec::new(),
+        };
         if after.iter().any(|p| p == pr_id) {
             return Ok(());
         }
@@ -847,11 +915,14 @@ pub async fn list_prs(
 ) -> anyhow::Result<Vec<PullRequest>> {
     let mut node = P2pNode::new(parse_bootstrap(bootstrap)?, parse_relays(relays)?).await?;
     let index: Vec<String> = match node.get_record(&pr_index_key(target)).await? {
-        Some(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Some(bytes) => parse_pr_index(&bytes)?,
         None => return Ok(Vec::new()),
     };
     let mut prs = Vec::new();
     for pr_id in index {
+        if !crate::repo::is_pr_id(&pr_id) {
+            continue;
+        }
         let key = pr_record_key(target, &pr_id);
         if let Some(bytes) = node.get_record(&key).await? {
             if let Ok(pr) = serde_json::from_slice::<PullRequest>(&bytes) {
@@ -864,25 +935,41 @@ pub async fn list_prs(
     Ok(prs)
 }
 
+/// Teto do inbox local de PRs recebidos via gossipsub (limita o crescimento
+/// do arquivo sob spam de tópico).
+const MAX_INBOX_PRS: usize = 128;
+
 /// Grava um PR recebido pelo gossipsub no inbox local (dedup por `pr_id` +
-/// `fork_head_hash`), sem confiar em nada: o chamador já validou a assinatura.
+/// `fork_head_hash`), sem confiar em nada: o PR é revalidado aqui mesmo.
 pub fn store_pr_inbox(pr: &PullRequest) -> anyhow::Result<bool> {
+    anyhow::ensure!(pr.is_valid(), "PR inválido não entra no inbox");
     let path = std::path::Path::new(".p2pgit/inbox-prs.json");
-    let mut inbox: Vec<PullRequest> = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    crate::safe_path::ensure_no_symlink(path)?;
+
+    let mut inbox: Vec<PullRequest> = match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            serde_json::from_str(&raw).map_err(|e| anyhow!("inbox de PRs corrompido ({})", e))?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
     if inbox
         .iter()
         .any(|p| p.pr_id == pr.pr_id && p.fork_head_hash == pr.fork_head_hash)
     {
         return Ok(false);
     }
+    anyhow::ensure!(
+        inbox.len() < MAX_INBOX_PRS,
+        "inbox de PRs cheio ({MAX_INBOX_PRS} entradas) — recusando novo PR"
+    );
     inbox.push(pr.clone());
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
+        crate::safe_path::ensure_no_symlink(parent)?;
+        crate::fsutil::restrict_directory(parent)?;
     }
-    std::fs::write(path, serde_json::to_string_pretty(&inbox)?)?;
+    crate::fsutil::atomic_write(path, serde_json::to_string_pretty(&inbox)?.as_bytes())?;
     Ok(true)
 }
 
@@ -950,12 +1037,6 @@ pub async fn publish_alias(
 
 /// Semeia o repositório local na DHT: HEAD, histórico completo e aliases.
 /// Retorna o número de registros gravados.
-pub async fn seed_local_repo(node: &mut P2pNode) -> anyhow::Result<usize> {
-    let id = load_local_identity(std::path::Path::new(".p2pgit/identity.json"))?
-        .ok_or_else(|| anyhow::anyhow!("identidade local ausente"))?;
-    seed_local_repo_with_identity(node, &id).await
-}
-
 async fn seed_local_repo_with_identity(
     node: &mut P2pNode,
     id: &RepoIdentity,
@@ -1222,6 +1303,32 @@ mod tests {
         assert_eq!(loaded.public_key_hex, identity.public_key_hex);
 
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn pr_index_parsing_rejects_corruption_and_filters_invalid_ids() {
+        // JSON corrompido = envenenamento explícito (erro), nunca lista vazia
+        // implícita — o que apagaria as entradas legítima na próxima escrita.
+        assert!(parse_pr_index(b"not-json").is_err());
+        assert!(parse_pr_index(b"{}").is_err());
+
+        // IDs fora do formato `pr_id` (16 hex) são descartados.
+        let index = serde_json::to_vec(&vec![
+            "0123456789abcdef".to_string(),
+            "curto".to_string(),
+            "gggggggggggggggg".to_string(),
+            "0123456789ABCDEF".to_string(),
+        ])
+        .unwrap();
+        let parsed = parse_pr_index(&index).unwrap();
+        assert_eq!(parsed, vec!["0123456789abcdef", "0123456789ABCDEF"]);
+
+        // Teto de entradas: limita o custo de listagem sob registro envenenado.
+        let big: Vec<String> = (0..MAX_PR_INDEX_ENTRIES + 10)
+            .map(|i| format!("{i:016x}"))
+            .collect();
+        let parsed = parse_pr_index(&serde_json::to_vec(&big).unwrap()).unwrap();
+        assert_eq!(parsed.len(), MAX_PR_INDEX_ENTRIES);
     }
 
     #[test]

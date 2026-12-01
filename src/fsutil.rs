@@ -126,10 +126,19 @@ fn replace_file(tmp: &Path, path: &Path) -> io::Result<()> {
 
 /// Restricts key-file permissions on Unix and protects the DACL on Windows.
 pub fn restrict_owner_readwrite(path: &Path) -> anyhow::Result<()> {
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        anyhow::bail!(
+            "symlink não é permitido para arquivo restrito: {}",
+            path.display()
+        );
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perm = fs::metadata(path)?.permissions();
+        let mut perm = fs::symlink_metadata(path)?.permissions();
         perm.set_mode(0o600);
         fs::set_permissions(path, perm)?;
     }
@@ -138,14 +147,32 @@ pub fn restrict_owner_readwrite(path: &Path) -> anyhow::Result<()> {
         #[cfg(windows)]
         windows_acl::restrict_file(path)?;
         #[cfg(not(windows))]
-        fs::metadata(path)?;
+        fs::symlink_metadata(path)?;
     }
     Ok(())
 }
 
 /// Restricts a service/state directory to its owner (and system administrators on Windows).
 pub fn restrict_directory(path: &Path) -> anyhow::Result<()> {
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        anyhow::bail!(
+            "symlink não é permitido para diretório restrito: {}",
+            path.display()
+        );
+    }
     fs::create_dir_all(path)?;
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        anyhow::bail!(
+            "symlink não é permitido para diretório restrito: {}",
+            path.display()
+        );
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -171,6 +198,8 @@ pub fn restrict_service_config_directory(path: &Path) -> anyhow::Result<()> {
 }
 
 pub fn read_private_json<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
+    // `restrict_owner_readwrite` já rejeita symlink; a leitura logo em seguida
+    // minimiza a janela de troca (TOCTOU) entre checagem e abertura.
     restrict_owner_readwrite(path)?;
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }

@@ -187,6 +187,7 @@ impl RegistryStore {
         if !path.exists() {
             return Ok(Self::default());
         }
+        crate::safe_path::ensure_no_symlink(path)?;
 
         let mut store: Self = serde_json::from_slice(&fs::read(path)?)?;
         for (key, record) in &mut store.records {
@@ -448,7 +449,11 @@ fn validate_public_key(public_key: &str) -> anyhow::Result<String> {
     let bytes: [u8; 32] = bytes
         .try_into()
         .map_err(|_| anyhow!("chave pública deve ter 64 caracteres hexadecimais"))?;
-    VerifyingKey::from_bytes(&bytes).map_err(|_| anyhow!("chave pública Ed25519 inválida"))?;
+    let key =
+        VerifyingKey::from_bytes(&bytes).map_err(|_| anyhow!("chave pública Ed25519 inválida"))?;
+    if key.is_weak() {
+        bail!("chave pública fraca (ordem pequena) não é permitida");
+    }
     Ok(public_key.to_ascii_lowercase())
 }
 
@@ -647,15 +652,25 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
             | RegistryAction::Recover { .. }
             | RegistryAction::Transfer { .. }) => match store.mutate(&nonce, action) {
                 Ok(result) => result,
-                Err(error) => RegistryResult::Rejected {
-                    message: error.to_string(),
-                },
+                Err(error) => {
+                    tracing::warn!(error = %error, "registry mutation rejected");
+                    RegistryResult::Rejected {
+                        message: if error.to_string().starts_with("stale version") {
+                            "stale version".into()
+                        } else {
+                            "registro recusado pelo registry".into()
+                        },
+                    }
+                }
             },
             RegistryAction::Resolve { name, namespace } => match store.resolve(&name, &namespace) {
                 Ok(result) => result,
-                Err(error) => RegistryResult::Rejected {
-                    message: error.to_string(),
-                },
+                Err(error) => {
+                    tracing::warn!(error = %error, "registry resolve rejected");
+                    RegistryResult::Rejected {
+                        message: "nome não encontrado ou registro inválido".into(),
+                    }
+                }
             },
         }
     };
@@ -700,7 +715,13 @@ where
         let accepted = tokio::select! {
             _ = &mut shutdown => break,
             Some(_) = connections.join_next(), if !connections.is_empty() => continue,
-            result = listener.accept() => result?,
+            result = listener.accept() => match result {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    eprintln!("[registry] accept falhou: {error}");
+                    continue;
+                }
+            },
         };
         let (stream, _) = accepted;
         let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
@@ -790,7 +811,9 @@ where
         .map(|(cert, key)| server_tls_config(cert, key))
         .transpose()?;
 
-    fs::create_dir_all(data_dir)?;
+    crate::safe_path::ensure_no_symlink(data_dir)?;
+    crate::fsutil::restrict_directory(data_dir)?;
+    crate::safe_path::ensure_no_symlink(data_dir)?;
     let identity = load_or_create_registry_identity(data_dir)?;
     validate_secret_identity(&identity)?;
 
@@ -1659,7 +1682,10 @@ mod tests {
         };
         assert_eq!(record.protocol_version, 2);
         assert_eq!(record.version, 1);
-        assert_eq!(record.recovery_pubkey_hex, Some(replacement.public_key_hex));
+        assert_eq!(
+            record.recovery_pubkey_hex,
+            Some(replacement.public_key_hex.clone())
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

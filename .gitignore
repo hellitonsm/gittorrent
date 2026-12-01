@@ -44,7 +44,6 @@ node_modules/
 
 # Local p2pgit state
 .p2pgit/
-!.p2pgit/identity.json
 !.p2pgit/commit_*.json
 !.p2pgit/HEAD
 !.p2pgit/aliases.json

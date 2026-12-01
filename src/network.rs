@@ -86,6 +86,8 @@ impl AliasRecord {
     pub fn is_valid(&self) -> bool {
         let payload = format!("{}:{}:{}", self.alias, self.namespace, self.target_address);
         RepoIdentity::verify_signature(&self.pubkey_hex, payload.as_bytes(), &self.signature)
+            && RepoIdentity::verify_address(&self.target_address)
+                .is_ok_and(|key| hex::encode(key.to_bytes()).eq_ignore_ascii_case(&self.pubkey_hex))
     }
 
     /// Alias totalmente qualificado, ex: "meu-projeto.open.p2pgit".
@@ -110,8 +112,15 @@ impl AliasRegistry {
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
-        Ok(())
+        crate::safe_path::ensure_no_symlink(path)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                crate::safe_path::ensure_no_symlink(parent)?;
+                crate::fsutil::restrict_directory(parent)?;
+                crate::safe_path::ensure_no_symlink(parent)?;
+            }
+        }
+        crate::fsutil::atomic_write(path, serde_json::to_string_pretty(self)?.as_bytes())
     }
 
     pub fn insert(&mut self, record: AliasRecord) -> anyhow::Result<()> {
@@ -167,6 +176,7 @@ pub fn client_download_guard_at(
 
     // 3. Inspeciona cada arquivo baixado contra binários ocultos ou Base64.
     for (path, content) in &commit.files {
+        crate::safe_path::validate_relative_path(path)?;
         match inspect_file_content(Path::new(path), content.as_bytes()) {
             ContentStatus::CleanText => continue,
             ContentStatus::BinaryDetected(msg) | ContentStatus::Base64PayloadDetected(msg) => {
@@ -201,7 +211,8 @@ pub fn client_download_guard_at(
     // 4. Binários externos: verificados quando presentes; ausentes → aviso
     //    com instrução para rodar `p2pgit fetch-binaries`.
     for bin in &commit.external_binaries {
-        let bin_path = base.join("binaries").join(&bin.file_path);
+        crate::safe_path::validate_relative_path(&bin.file_path)?;
+        let bin_path = crate::safe_path::safe_join(&base.join("binaries"), &bin.file_path)?;
         if !bin_path.exists() {
             println!(
                 "\n[AVISO] Binário '{}' ainda não baixado (esperado MD5 {}).",
@@ -224,6 +235,7 @@ pub fn client_download_guard_at(
     if !commit.linked_repos.is_empty() {
         println!("\n[INFO] Repositórios essenciais vinculados:");
         for dep in &commit.linked_repos {
+            crate::safe_path::validate_relative_path(&dep.mount_path)?;
             let short: String = dep.pinned_commit_hash.chars().take(8).collect();
             println!(
                 "  - {} -> {} @ {}",
@@ -290,7 +302,7 @@ impl AliasEnvelope {
 // ============ Anúncio de novo HEAD (gossipsub) ============
 
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
-pub const ANNOUNCE_MAX_AGE_SECS: u64 = 24 * 3600;
+pub const ANNOUNCE_MAX_AGE_SECS: u64 = crate::config::ANNOUNCE_MAX_AGE_SECS;
 
 /// Mensagem do tópico `p2pgit/announce/v1`: "meu HEAD agora é X".
 #[cfg_attr(not(feature = "network"), allow(dead_code))]

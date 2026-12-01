@@ -31,7 +31,10 @@ pub fn inspect_file_content(path: &Path, content: &[u8]) -> ContentStatus {
         .filter(|c| c.is_control() && *c != '\n' && *c != '\r' && *c != '\t')
         .count();
 
-    if !text.is_empty() && (control_chars as f64 / text.len() as f64) > 0.02 {
+    if !text.is_empty()
+        && (control_chars as f64 / text.chars().count() as f64)
+            > crate::config::CONTROL_CHAR_THRESHOLD
+    {
         return ContentStatus::BinaryDetected(format!(
             "Alta densidade de caracteres de controle em {:?}",
             path
@@ -54,7 +57,7 @@ fn detect_embedded_base64(text: &str) -> bool {
         let trimmed = line.trim();
 
         // Ignora linhas curtas (variáveis normais ou hashes curtos).
-        if trimmed.len() < 120 {
+        if trimmed.len() < crate::config::BASE64_MIN_LEN {
             continue;
         }
 
@@ -64,7 +67,7 @@ fn detect_embedded_base64(text: &str) -> bool {
             .max_by_key(|s| s.len())
             .unwrap_or("");
 
-        if candidate.len() >= 120 && !candidate.contains(' ') {
+        if candidate.len() >= crate::config::BASE64_MIN_LEN && !candidate.contains(' ') {
             let is_b64_charset = candidate.chars().all(|c| {
                 c.is_ascii_alphanumeric()
                     || c == '+'
