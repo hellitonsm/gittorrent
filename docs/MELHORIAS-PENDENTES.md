@@ -19,6 +19,8 @@ concretas; **parcial/pendente** continua sem conclusão ou testes suficientes.
   valida identidade; `Commands::Status` valida segredo; `generate_recovery_key`
   no-clobber; `persist_server_update`, `lock_recovery`, `atomic_write` endurecidos;
   `RepoIdentity::from_seed` zera `seed`. `read_private_json` no Unix rejeita hardlinks (`nlink == 1`).
+  `worktree::read_existing_file` no Unix rejeita hardlinks no handle aberto;
+  `write_noclobber` cria novo arquivo com permissão restrita `0600` antes de gravar segredo.
   **`RepoIdentity` ainda deriva `Serialize`
   e contém `private_key_hex`; não há separação `RepoSigningKey`/`RepoIdentity`.**
 - `BinaryManifestEntry` valida hashes, caminho, descrição e duplicatas;
@@ -43,7 +45,7 @@ concretas; **parcial/pendente** continua sem conclusão ou testes suficientes.
 
 ## Validação local
 
-- `cargo test --all-features --all-targets`: **103 testes passaram**.
+- `cargo test --all-features --all-targets`: **108 testes passaram**.
 - `cargo check --all-targets --all-features`: OK.
 - `cargo clippy --all-targets --all-features`: 0 erros, 58 warnings.
 - `cargo fmt --all --check`: OK.
@@ -93,8 +95,8 @@ no-follow `OpenOptionsFollowExt`, `read_existing_file`, `read_private_json`,
 `read_manifest`, `read_bundle`, `atomic_write`, `worktree::StagedFile`, `cap-std`,
 rename atômico, `sync_all`, `canonical_address`, `provenance::address_key`.
 **Pendente:** sem eliminação completa de TOCTOU; `atomic_write` não cap-std;
-Windows ACL por caminho; `apply_files`
-não rejeita hardlink para leitura em `read_existing_file`; `ensure_no_symlink` check+act. **Parcial.**
+Windows ACL por caminho; `ensure_no_symlink` check+act. `worktree::read_existing_file`
+no Unix rejeita hardlinks no handle aberto. **Parcial.**
 
 ### 5. `fsutil`, manifests, segredos
 
@@ -108,7 +110,9 @@ não rejeita hardlink para leitura em `read_existing_file`; `ensure_no_symlink` 
 `atomic_write_secure` não existem; **`RepoIdentity: Serialize` + `private_key_hex`**;
 não `RepoSigningKey` type-level; não `Secret`; `private_key_hex` não `Zeroizing`;
 Windows `restrict_file` por caminho; `restrict_owner_readwrite` por caminho;
-não todos `read_*` usam no-follow + limite; hardlink é rejeitado em `read_private_json` no Unix. **Parcial.**
+não todos `read_*` usam no-follow + limite; hardlinks são rejeitados em
+`read_private_json` e `worktree::read_existing_file` no Unix. `write_noclobber`
+cria novos segredos restritos antes da escrita. **Parcial.**
 
 ---
 

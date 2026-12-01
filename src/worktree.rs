@@ -184,10 +184,28 @@ pub fn read_existing_file(root: &Dir, path: &Path) -> anyhow::Result<Option<File
     if existing_file(&dir, name)?.is_none() {
         return Ok(None);
     }
-    Ok(Some(dir.open_with(
+    let file = dir.open_with(
         name,
         OpenOptions::new().read(true).follow(FollowSymlinks::No),
-    )?))
+    )?;
+    // Recheck on the opened handle; checking `symlink_metadata` alone is TOCTOU.
+    ensure_open_file_not_hardlink(&file)?;
+    Ok(Some(file))
+}
+
+fn ensure_open_file_not_hardlink(file: &File) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use cap_fs_ext::MetadataExt;
+        let metadata = file.metadata()?;
+        anyhow::ensure!(
+            metadata.nlink() == 1,
+            "arquivo com hardlink não pode ser lido com segurança"
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
 }
 
 pub struct StagedFile {
@@ -351,5 +369,19 @@ mod tests {
         write_file(&dir, Path::new("hardlink"), &b"new"[..]).unwrap();
         assert_eq!(fs::read_to_string(&outside_file).unwrap(), "original");
         assert_eq!(dir.read_to_string("hardlink").unwrap(), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_existing_file_rejects_hardlinked_files() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("file");
+        fs::write(&outside_file, "original").unwrap();
+        fs::hard_link(&outside_file, root.path().join("hardlink")).unwrap();
+
+        let dir = open_root(root.path()).unwrap();
+        assert!(read_existing_file(&dir, Path::new("hardlink")).is_err());
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "original");
     }
 }

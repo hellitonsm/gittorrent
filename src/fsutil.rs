@@ -133,10 +133,9 @@ pub fn write_noclobber(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         crate::safe_path::ensure_no_symlink(parent)?;
     }
     crate::safe_path::ensure_no_symlink(path)?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
+    // `create_temp_file` uses `create_new`, restricted Unix mode 0600, and
+    // restricted Windows DACL before any secret bytes are written.
+    let mut file = create_temp_file(path)?;
     let result = (|| -> anyhow::Result<()> {
         // Restrict the newly-created inode BEFORE writing any secret material.
         restrict_permissions_open_file(path, &file)?;
@@ -596,6 +595,31 @@ mod tests {
                 0o600
             );
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn write_noclobber_creates_new_secret_and_does_not_clobber() {
+        let dir = scratch();
+        let path = dir.join("recovery.json");
+        write_noclobber(&path, b"first").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        assert!(write_noclobber(&path, b"second").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_noclobber_creates_mode_600_before_writing_secret() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch();
+        let path = dir.join("recovery.json");
+        write_noclobber(&path, b"secret").unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
