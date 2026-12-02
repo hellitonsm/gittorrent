@@ -15,6 +15,7 @@ concretas; **parcial/pendente** continua sem conclusão ou testes suficientes.
 - `worktree::validate_relative_path` delega `safe_path::validate_relative_path`;
   `safe_output_join`, no-follow, `subdirectory` endurecida, `worktree::write_file`.
 - `read_private_json` no-follow, limite 8 MiB, mesmo handle no Unix; `read_manifest`
+  distingue ausente (lista vazia) de presente-porém-vazio/corrompido (erro);
   e `read_bundle` no-follow e limitados; `read_head` valida hash; `read_signer`
   valida identidade; `Commands::Status` valida segredo; `generate_recovery_key`
   no-clobber; `persist_server_update`, `lock_recovery`, `atomic_write` endurecidos;
@@ -36,18 +37,18 @@ concretas; **parcial/pendente** continua sem conclusão ou testes suficientes.
   `home_dir`, `lock_recovery`, `persist_server_update`, `MountOptions`/`MountContext`.
   `#[allow(clippy::too_many_arguments)]` removido. **`main.rs`, `naming.rs`,
   `p2p.rs` não foram split; há `unwrap`/`expect`.**
-- Clippy `--fix`; `cargo fmt`; `go fmt`. **58 warnings; `-D warnings` não passa.**
+- Clippy `--fix`; `cargo fmt`; `go fmt`. **0 warnings; `-D warnings` passa.**
 - `Cargo.toml` `rust-version="1.85"`; `git_torrent` + `p2pgit` `[[bin]]`;
   CI stable+MSRV, `--all-features`, `--all-targets`, `network`, Go, gofmt,
-  `go test`, `go vet`, Clippy, `cargo audit`. **Não `-D warnings`.**
+  `go test`, `go vet`, Clippy, `cargo audit`. **`-D warnings` aplicado.**
 - Docs `PROTOCOLO`, `AUDITORIA-PROVENIENCIA`, `GUIA-IMPLEMENTACAO`, `README`
   atualizados parcialmente.
 
 ## Validação local
 
-- `cargo test --all-features --all-targets`: **108 testes passaram**.
+- `cargo test --all-features --all-targets`: **121 testes passaram** (testes de rede reais ficaram limitados por restrições de sandbox; dependem de CI).
 - `cargo check --all-targets --all-features`: OK.
-- `cargo clippy --all-targets --all-features`: 0 erros, 58 warnings.
+- `cargo clippy --all-targets --all-features`: 0 erros, 0 warnings.
 - `cargo fmt --all --check`: OK.
 - `gofmt`, `go test ./...`, `go vet ./...` em `gui-go`: OK; **4 testes Go**.
 - `cargo audit`: não executado localmente; `cargo-audit` ausente.
@@ -127,13 +128,32 @@ cria novos segredos restritos antes da escrita. **Parcial.**
 `download_via_magnet`, `install_verified_binary`.
 **Pendente:** SHA-256 não obrigatório; MD5 permanece; infohash só sintático;
 `--select-file=1` não verifica torrent com `aria2c --show-files`; layout
-`binaries/<file_path>` não totalmente documentado; `add-binary` não move arquivo;
-`check-binary` não lê `.binary` automaticamente. **Parcial.**
+`binaries/<file_path>` não totalmente documentado; `add-binary` não move arquivo.
+`check-binary` sem MD5 explícito lê `.binary` estritamente; com MD5 explícito
+a verificação é independente: `.binary` e `binaries.lock` não são sequer lidos
+e nenhuma associação por caminho é aplicada, apenas os checksums informados
+são validados. Sem MD5
+explícito, a associação usa caminhos canonicalizados: lock do `fetch-binaries`
+(`output_path`, `md5`/`sha256`), `binaries/<file_path>`, raiz do repositório e
+sufixo relativo. Um registro de lock é descartado como obsoleto se seus hashes
+não descrevem mais o arquivo; o MD5 do próprio arquivo desempata entradas
+sobrepostas. Nunca associa arquivos absolutos fora do repositório sem lock. Case sensitivity
+segue o filesystem real via `canonicalize`, inclusive no fallback de diretório
+personalizado e com componentes numéricos consecutivos (percorre os componentes
+até o primeiro com letra ASCII, sem subir além dele nem usar symlinks com case
+diferente). Candidatos de layout forte e de sufixo personalizado são avaliados
+juntos: sobreposições sem lock geram erro. `--expected-sha256` acumula com
+`sha256_hash` sem sobrescrever; quando nenhum SHA-256 é esperado, o digest não
+é calculado. **Parcial.**
 
 ### 7. `fetch-binaries`
 
 **Implementado:** `.p2pgit/binaries.lock`, `status=failed`, `Err`, `failed`,
 `skipped`, `--strict`, `aria2c`, hash divergente, `worktree`, `preflight`.
+O lock é lido com limite de 8 MiB, sem converter falha de leitura em lock
+vazio. O writer respeita o mesmo limite: se repetir `output_path` estouraria,
+grava `output_dir` uma vez e um array `results` sem `output_path` (formato
+compacto reconstruído na leitura; formato antigo continua aceito).
 **Pendente:** testes CLI para `aria2c` ausente, falha, hash, `skipped`, lock JSON.
 **Parcial.**
 
@@ -195,22 +215,23 @@ label; `password` não limpo internamente; outputs/logs. **Parcial.**
 `provenance::contains_ancestor`; `ROUNDS_NONZERO`; `RepositoryKey::derive`
 `copy_from_slice`; `desktop`; `load_commit`; `find_commit_file`; `home_dir`;
 `lock_recovery`; `persist_server_update`; `MountOptions`; `MountContext`;
-`#[allow(dead_code)]`; `#[allow(clippy::too_many_arguments)]`.
+`#[allow(dead_code)]`; `#[allow(clippy::too_many_arguments)]` apenas na API
+pública do registry (o restante foi removido).
 **Pendente:** split `cli/checkout/clone/pr/merge/binary/mount/server/registry`;
 `main.rs`, `naming.rs`, `p2p.rs`; `unwrap`/`expect`. **Parcial.**
 
 ### 14. Clippy
 
 **Implementado:** `cargo clippy --fix`, `cargo fmt`, `go fmt`, `go vet`;
-`MountOptions`; remoção `#[allow]`. **Pendente:** 58 warnings; `-D warnings`
-não passa; CI não usa `-D warnings`. **Parcial.**
+`MountOptions`; remoção de `#[allow]` desnecessários; 0 warnings.
+`-D warnings` passa localmente. **Concluído.**
 
 ### 15. CI, MSRV, segurança, docs
 
 **Implementado:** `rust-version=1.85`; `git_torrent` + `p2pgit`; `cargo test
 --all-targets`, `--all-features`, `network`; Clippy; Go; gofmt; `go test`;
 `go vet`; `cargo audit`; `cargo fmt`; `cargo check`; MSRV CI; docs.
-**Pendente:** `-D warnings`; audit local; MSRV 1.85 local não verificado;
+**Pendente:** audit local; MSRV 1.85 local não verificado;
 docs incompletos. **Parcial.**
 
 ### 16. Testes
@@ -230,4 +251,4 @@ recovery no-clobber, `read_manifest` limite, `apply_files` rollback. **Parcial.*
 Implementação substancial, mas **não conclui todos os itens**. Pendentes:
 transação atômica global, atomicidade DHT, eliminação total TOCTOU/symlink/
 hardlink, segredos type-level, `RepoIdentity: Serialize`, split módulos,
-`-D warnings`, MSRV verificado, `cargo audit`, testes focados. **Sem `push`.**
+MSRV verificado, `cargo audit`, testes focados. **Sem `push`.**

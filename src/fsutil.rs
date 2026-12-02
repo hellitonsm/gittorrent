@@ -236,6 +236,9 @@ pub fn restrict_service_config_directory(path: &Path) -> anyhow::Result<()> {
 }
 
 pub fn read_private_json<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
+    use cap_fs_ext::OpenOptionsFollowExt;
+    const MAX_PRIVATE_JSON_BYTES: u64 = 8 * 1024 * 1024;
+
     // Open without following symlinks; read and restrict permissions on the same file.
     let parent = path
         .parent()
@@ -247,11 +250,9 @@ pub fn read_private_json<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> 
     let dir = crate::worktree::open_existing_root(parent)?
         .ok_or_else(|| anyhow::anyhow!("diretório ausente: {}", parent.display()))?;
     let mut options = cap_std::fs::OpenOptions::new();
-    use cap_fs_ext::OpenOptionsFollowExt;
     options.read(true).follow(cap_fs_ext::FollowSymlinks::No);
     let file = dir.open_with(file_name, &options)?.into_std();
     restrict_owner_readwrite_open_file(path, &file)?;
-    const MAX_PRIVATE_JSON_BYTES: u64 = 8 * 1024 * 1024;
     let mut bytes = Vec::new();
     file.take(MAX_PRIVATE_JSON_BYTES + 1)
         .read_to_end(&mut bytes)?;

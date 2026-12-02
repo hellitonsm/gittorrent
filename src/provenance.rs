@@ -447,7 +447,7 @@ pub mod tests {
     #[test]
     fn graph_authenticates_fork_boundary_and_requires_every_object() {
         let (owner, fork, base, child) = fork_fixture();
-        assert!(validate_graph(&child, &[base.clone()]).is_ok());
+        assert!(validate_graph(&child, std::slice::from_ref(&base)).is_ok());
         assert!(validate_graph(&child, &[]).is_err());
         assert!(validate_graph(&child, &[base.clone(), base.clone()]).is_err());
         let unrelated = signed(
@@ -551,7 +551,7 @@ pub mod tests {
         crate::save_commit(&root, &legacy).unwrap();
         let origin = ensure_origin(&root, &owner, Some(&legacy)).unwrap();
         let next = signed(&owner, Some(hash.clone()), origin);
-        validate_graph(&next, &[legacy.clone()]).unwrap();
+        validate_graph(&next, std::slice::from_ref(&legacy)).unwrap();
         crate::save_commit(&root, &next).unwrap();
         let replacement = RepoIdentity::generate(None);
         transition_identity(&root, &replacement).unwrap();

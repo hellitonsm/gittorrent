@@ -11,17 +11,18 @@ pub enum ContentStatus {
 pub fn inspect_file_content(path: &Path, content: &[u8]) -> ContentStatus {
     // 1. Detecção de Null Bytes (indicador clássico de arquivo binário).
     if content.contains(&0x00) {
-        return ContentStatus::BinaryDetected(format!("Byte nulo (0x00) detectado em {path:?}"));
+        return ContentStatus::BinaryDetected(format!(
+            "Byte nulo (0x00) detectado em {}",
+            path.display()
+        ));
     }
 
     // 2. Validação estrita UTF-8 (código puro deve ser texto válido).
-    let text = match std::str::from_utf8(content) {
-        Ok(t) => t,
-        Err(_) => {
-            return ContentStatus::BinaryDetected(format!(
-                "Codificação não-UTF8 detectada em {path:?}"
-            ));
-        }
+    let Ok(text) = std::str::from_utf8(content) else {
+        return ContentStatus::BinaryDetected(format!(
+            "Codificação não-UTF8 detectada em {}",
+            path.display()
+        ));
     };
 
     // 3. Proporção de caracteres de controle não-imprimíveis.
@@ -30,19 +31,22 @@ pub fn inspect_file_content(path: &Path, content: &[u8]) -> ContentStatus {
         .filter(|c| c.is_control() && *c != '\n' && *c != '\r' && *c != '\t')
         .count();
 
-    if !text.is_empty()
-        && (control_chars as f64 / text.chars().count() as f64)
-            > crate::config::CONTROL_CHAR_THRESHOLD
+    let control_chars = u32::try_from(control_chars).unwrap_or(u32::MAX);
+    let total_chars = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
+    if total_chars > 0
+        && f64::from(control_chars) / f64::from(total_chars) > crate::config::CONTROL_CHAR_THRESHOLD
     {
         return ContentStatus::BinaryDetected(format!(
-            "Alta densidade de caracteres de controle em {path:?}"
+            "Alta densidade de caracteres de controle em {}",
+            path.display()
         ));
     }
 
     // 4. Heurística Anti-Base64 (detecta blocos longos contínuos sem espaços).
     if detect_embedded_base64(text) {
         return ContentStatus::Base64PayloadDetected(format!(
-            "Possível payload Base64 embutido detectado em {path:?}"
+            "Possível payload Base64 embutido detectado em {}",
+            path.display()
         ));
     }
 

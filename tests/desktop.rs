@@ -107,6 +107,7 @@ fn encrypted_profile_forks_commits_and_delivers_a_verifiable_pr() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // Verifica recuperação completa: mnemonic, assinante e backups.
 fn mnemonic_restores_existing_signer_and_exports_private_backups() {
     let scratch = tempfile::tempdir().unwrap();
     let home = scratch.path().join("home");

@@ -18,10 +18,7 @@ pub const DEFAULT_NAMESPACE: &str = "open.p2pgit";
 /// - commit do histórico: `<endereço>#<hash>`
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
 pub fn commit_record_key(address: &str, hash: Option<&str>) -> String {
-    match hash {
-        Some(h) => format!("{address}#{h}"),
-        None => address.to_string(),
-    }
+    hash.map_or_else(|| address.to_string(), |h| format!("{address}#{h}"))
 }
 
 /// Immutable, content-addressed object. Authority comes from authenticated parent hashes.
@@ -55,16 +52,17 @@ pub fn decode_head_record(
     value: &[u8],
     policy: GuardPolicy,
 ) -> anyhow::Result<(Commit, Option<crate::trust::HeadRecord>)> {
-    anyhow::ensure!(
-        value.len() <= crate::provenance::MAX_OBJECT_BYTES + 4096,
-        "HEAD excede limite"
-    );
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Input {
         Head(crate::trust::HeadRecord),
         Legacy(Commit),
     }
+
+    anyhow::ensure!(
+        value.len() <= crate::provenance::MAX_OBJECT_BYTES + 4096,
+        "HEAD excede limite"
+    );
     let (commit, record) = match serde_json::from_slice(value)? {
         Input::Head(record) => {
             anyhow::ensure!(
@@ -277,7 +275,7 @@ pub fn validate_commit_content(commit: &Commit, policy: GuardPolicy) -> anyhow::
     for (path, content) in &commit.files {
         crate::safe_path::validate_relative_path(path)?;
         match inspect_file_content(Path::new(path), content.as_bytes()) {
-            ContentStatus::CleanText => continue,
+            ContentStatus::CleanText => {}
             ContentStatus::BinaryDetected(msg) | ContentStatus::Base64PayloadDetected(msg) => {
                 println!("\n==================== ALERTA DE SEGURANÇA ====================");
                 println!("O repositório remoto tentou enviar conteúdo suspeito/binário!");
@@ -447,17 +445,14 @@ impl HeadAnnouncement {
         {
             return false;
         }
-        match RepoIdentity::verify_address(&self.address) {
-            Ok(key) => {
-                hex::encode(key.to_bytes()) == self.pubkey_hex
-                    && RepoIdentity::verify_signature(
-                        &self.pubkey_hex,
-                        self.payload().as_bytes(),
-                        &self.signature,
-                    )
-            }
-            Err(_) => false,
-        }
+        RepoIdentity::verify_address(&self.address).is_ok_and(|key| {
+            hex::encode(key.to_bytes()) == self.pubkey_hex
+                && RepoIdentity::verify_signature(
+                    &self.pubkey_hex,
+                    self.payload().as_bytes(),
+                    &self.signature,
+                )
+        })
     }
 }
 

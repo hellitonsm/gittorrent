@@ -169,13 +169,13 @@ impl PullRequest {
 
     pub fn create(
         identity: &RepoIdentity,
-        target_address: String,
+        target_address: &str,
         proposed_commit: Commit,
         fork_head_hash: String,
         base_commit_hash: Option<String>,
         ancestry: Vec<Commit>,
     ) -> anyhow::Result<Self> {
-        let target_address = crate::identity::RepoIdentity::canonical_address(&target_address)?;
+        let target_address = crate::identity::RepoIdentity::canonical_address(target_address)?;
         let mut pr = Self {
             pr_id: fork_head_hash.clone(),
             target_repo_address: target_address,
@@ -761,7 +761,7 @@ mod tests {
         let head = commit.compute_hash();
         let pr = PullRequest::create(
             &fork,
-            owner.onion_like_address.clone(),
+            &owner.onion_like_address,
             commit.clone(),
             head.clone(),
             Some(base.compute_hash()),
@@ -805,7 +805,7 @@ mod tests {
         let (owner, fork, base, child) = crate::provenance::tests::fork_fixture();
         let pr = PullRequest::create(
             &fork,
-            owner.onion_like_address.clone(),
+            &owner.onion_like_address,
             child.clone(),
             child.compute_hash(),
             Some(base.compute_hash()),

@@ -156,7 +156,7 @@ fn private_export(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+        .unwrap_or_else(|| Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     fsutil::restrict_owner_readwrite(tmp.path())?;
     tmp.write_all(bytes)?;
@@ -195,13 +195,14 @@ fn recovery_input() -> anyhow::Result<RecoveryInput> {
 }
 
 fn print_words(key: &[u8; 32]) -> anyhow::Result<()> {
-    let phrase = crate::mnemonic::encode(key);
-    // This explicit private command is consumed through a pipe by the GUI.
-    // Do not use tracing or include its output in the activity log.
     #[derive(Serialize)]
     struct Words<'a> {
         mnemonic: &'a str,
     }
+
+    let phrase = crate::mnemonic::encode(key);
+    // This explicit private command is consumed through a pipe by the GUI.
+    // Do not use tracing or include its output in the activity log.
     let json = Zeroizing::new(serde_json::to_vec(&Words { mnemonic: &phrase })?);
     io::stdout().write_all(&json)?;
     Ok(())

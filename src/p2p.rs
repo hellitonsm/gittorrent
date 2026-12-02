@@ -361,7 +361,7 @@ impl P2pNode {
         self.events.recv().await
     }
 
-    async fn wait_for_listen(&mut self, timeout: Duration) -> anyhow::Result<()> {
+    async fn wait_for_listen(&self, timeout: Duration) -> anyhow::Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
             if !self.listen_addrs().is_empty() {
@@ -429,7 +429,7 @@ impl P2pNode {
                 )))) if p == peer_id && connected_at.is_some() => {
                     return Ok(peer_id);
                 }
-                Ok(Some(_)) => continue,
+                Ok(Some(_)) => {}
             }
         }
     }
@@ -477,9 +477,9 @@ impl P2pNode {
                             "[DHT] registro '{key}' armazenado localmente; propagação falhou: {e}"
                         );
                     }
-                    _ => continue,
+                    _ => {}
                 },
-                Ok(Some(_)) => continue,
+                Ok(Some(_)) => {}
             }
         }
     }
@@ -529,21 +529,21 @@ impl P2pNode {
                             }
                             return Ok(None);
                         }
-                        _ => continue,
+                        _ => {}
                     },
-                    Ok(Some(_)) => continue,
+                    Ok(Some(_)) => {}
                 }
             }
         }
     }
 
-    pub async fn gossip_subscribe(&mut self, topic: &str) -> anyhow::Result<()> {
+    pub async fn gossip_subscribe(&self, topic: &str) -> anyhow::Result<()> {
         self.send_command(|tx| NodeCommand::Subscribe(topic.to_string(), tx))
             .await?
             .map_err(|e| anyhow::anyhow!("subscribe '{topic}': {e}"))
     }
 
-    pub async fn gossip_publish(&mut self, topic: &str, data: Vec<u8>) -> anyhow::Result<()> {
+    pub async fn gossip_publish(&self, topic: &str, data: Vec<u8>) -> anyhow::Result<()> {
         self.send_command(|tx| NodeCommand::Publish(topic.to_string(), data, tx))
             .await?
             .map_err(|e| anyhow::anyhow!("publish '{topic}': {e}"))
@@ -709,7 +709,9 @@ fn remember_alias_seq(key: &str, seq: u64) -> anyhow::Result<()> {
 
     let mut seqs: std::collections::BTreeMap<String, u64> = match std::fs::read_to_string(&path) {
         Ok(raw) => serde_json::from_str(&raw)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::collections::BTreeMap::default()
+        }
         Err(error) => return Err(error.into()),
     };
     if let Some(previous) = seqs.get(key) {
@@ -1158,6 +1160,7 @@ pub async fn run_dht(bootstrap: Vec<String>, relays: Vec<String>) -> anyhow::Res
     run_dht_until(bootstrap, relays, std::future::pending()).await
 }
 
+#[allow(clippy::too_many_lines)] // Orquestra o ciclo de vida completo do daemon.
 pub async fn run_dht_until<F>(
     bootstrap: Vec<String>,
     relays: Vec<String>,
@@ -1393,6 +1396,7 @@ mod tests {
         let path = scratch_identity_path().with_file_name("seq");
         let workers = 12;
         let allocations_per_worker = 20;
+        #[allow(clippy::needless_collect)] // Coleta força o spawn paralelo antes dos joins.
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 let path = path.clone();
@@ -1410,7 +1414,10 @@ mod tests {
             .collect();
         sequences.sort_unstable();
         let expected_count = workers * allocations_per_worker;
-        assert_eq!(sequences, (1..=expected_count as u64).collect::<Vec<_>>());
+        assert_eq!(
+            sequences,
+            (1..=u64::try_from(expected_count).unwrap()).collect::<Vec<_>>()
+        );
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             expected_count.to_string()
@@ -1486,7 +1493,7 @@ mod tests {
         for invalid in invalid {
             let input = invalid.replace("{peer}", &relay_peer.to_string());
             assert!(
-                parse_relays(&[input.clone()]).is_err(),
+                parse_relays(std::slice::from_ref(&input)).is_err(),
                 "accepted invalid relay multiaddr: {input}"
             );
         }
@@ -1622,12 +1629,9 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut found = None;
         while Instant::now() < deadline {
-            match a.get_record("chave-teste").await {
-                Ok(Some(v)) => {
-                    found = Some(v);
-                    break;
-                }
-                Ok(None) | Err(_) => continue,
+            if let Ok(Some(v)) = a.get_record("chave-teste").await {
+                found = Some(v);
+                break;
             }
         }
         assert_eq!(found.as_deref(), Some(b"valor-p2pgit".as_ref()));

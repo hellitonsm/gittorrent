@@ -105,10 +105,7 @@ pub fn safe_join(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
     validate_relative_path(relative)?;
 
     ensure_no_symlink(root)?;
-    let canonical_root = match root.canonicalize() {
-        Ok(path) => path,
-        Err(_) => root.to_path_buf(),
-    };
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
 
     // `relative` já não contém `\`, `:`, `..`, absoluto, etc.
     let mut current = canonical_root.clone();

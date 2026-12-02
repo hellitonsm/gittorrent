@@ -225,6 +225,7 @@ impl RegistryStore {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)] // Mutações do registry são mantidas juntas para auditoria.
     fn mutate(
         &mut self,
         nonce: &str,
@@ -258,7 +259,7 @@ impl RegistryStore {
                     &record.pubkey_hex,
                     nonce,
                     "reserve",
-                    proof,
+                    &proof,
                     &owner_signature,
                 )?;
                 let Some(existing) = self.records.get(&key) else {
@@ -305,7 +306,7 @@ impl RegistryStore {
                     &existing.pubkey_hex,
                     nonce,
                     "set_recovery",
-                    proof,
+                    &proof,
                     &owner_signature,
                 )?;
                 let mut next = existing.clone();
@@ -329,7 +330,9 @@ impl RegistryStore {
                 }
                 record.protocol_version = 2;
                 record.version = expected_version + 1;
-                record.recovery_pubkey_hex = existing.recovery_pubkey_hex.clone();
+                record
+                    .recovery_pubkey_hex
+                    .clone_from(&existing.recovery_pubkey_hex);
                 if record.pubkey_hex == existing.pubkey_hex
                     || record.pubkey_hex
                         == existing
@@ -355,7 +358,7 @@ impl RegistryStore {
                     existing.recovery_pubkey_hex.as_deref().unwrap(),
                     nonce,
                     "recover",
-                    proof,
+                    &proof,
                     &recovery_signature,
                 )?;
                 (key, record, expected_version)
@@ -397,14 +400,14 @@ impl RegistryStore {
                     &existing.pubkey_hex,
                     nonce,
                     "transfer",
-                    bytes.clone(),
+                    &bytes,
                     &owner_signature,
                 )?;
                 verify_operation_signature(
                     &record.pubkey_hex,
                     nonce,
                     "transfer",
-                    bytes,
+                    &bytes,
                     &new_owner_signature,
                 )?;
                 (key, record, expected_version)
@@ -460,7 +463,7 @@ fn validate_public_key(public_key: &str) -> anyhow::Result<String> {
 fn operation_payload(
     nonce: &str,
     operation: &str,
-    data: serde_json::Value,
+    data: &serde_json::Value,
 ) -> anyhow::Result<Vec<u8>> {
     Ok(serde_json::to_vec(&serde_json::json!({
         "protocol_version": 2,
@@ -474,7 +477,7 @@ fn verify_operation_signature(
     public_key: &str,
     nonce: &str,
     operation: &str,
-    data: serde_json::Value,
+    data: &serde_json::Value,
     signature: &str,
 ) -> anyhow::Result<()> {
     let payload = operation_payload(nonce, operation, data)?;
@@ -886,8 +889,7 @@ fn is_loopback_registry(address: &str) -> bool {
 }
 
 fn client_tls_config(ca_file: Option<&Path>) -> anyhow::Result<rustls::ClientConfig> {
-    let mut roots =
-        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut roots: rustls::RootCertStore = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
     if let Some(ca_file) = ca_file {
         let certs = CertificateDer::pem_file_iter(ca_file)
             .with_context(|| {
@@ -999,6 +1001,8 @@ async fn request_with_transport(
     Ok(response.result)
 }
 
+// Parâmetros explícitos espelham o payload assinado enviado ao registry.
+#[allow(clippy::too_many_arguments)]
 pub async fn register_name(
     address: &str,
     registry_key: &str,
@@ -1035,7 +1039,7 @@ pub async fn register_name(
         "recovery_pubkey_hex": recovery_pubkey_hex,
         "expected_version": 0,
     });
-    let owner_signature = identity.sign_data(&operation_payload(&nonce, "reserve", proof)?)?;
+    let owner_signature = identity.sign_data(&operation_payload(&nonce, "reserve", &proof)?)?;
     match request_with_nonce(
         address,
         registry_key,
@@ -1072,6 +1076,8 @@ pub async fn register_name(
     }
 }
 
+// Parâmetros explícitos espelham o payload assinado enviado ao registry.
+#[allow(clippy::too_many_arguments)]
 pub async fn set_recovery_key(
     address: &str,
     registry_key: &str,
@@ -1094,7 +1100,8 @@ pub async fn set_recovery_key(
         "recovery_pubkey_hex": recovery_pubkey_hex,
         "expected_version": expected_version,
     });
-    let owner_signature = identity.sign_data(&operation_payload(&nonce, "set_recovery", proof)?)?;
+    let owner_signature =
+        identity.sign_data(&operation_payload(&nonce, "set_recovery", &proof)?)?;
     let updated = mutation_result(
         request_with_nonce(
             address,
@@ -1121,6 +1128,8 @@ pub async fn set_recovery_key(
     )
 }
 
+// Parâmetros explícitos espelham o payload assinado enviado ao registry.
+#[allow(clippy::too_many_arguments)]
 pub async fn recover_name(
     address: &str,
     registry_key: &str,
@@ -1152,7 +1161,7 @@ pub async fn recover_name(
     });
     // The registry fills the already-authorized offline key into the committed record.
     let recovery_signature =
-        recovery_identity.sign_data(&operation_payload(&nonce, "recover", proof)?)?;
+        recovery_identity.sign_data(&operation_payload(&nonce, "recover", &proof)?)?;
     let updated = mutation_result(
         request_with_nonce(
             address,
@@ -1177,6 +1186,8 @@ pub async fn recover_name(
     )
 }
 
+// Parâmetros explícitos espelham o payload assinado enviado ao registry.
+#[allow(clippy::too_many_arguments)]
 pub async fn transfer_name(
     address: &str,
     registry_key: &str,
@@ -1208,7 +1219,7 @@ pub async fn transfer_name(
         "recovery_pubkey_hex": record.recovery_pubkey_hex,
         "expected_version": expected_version,
     });
-    let payload = operation_payload(&nonce, "transfer", proof)?;
+    let payload = operation_payload(&nonce, "transfer", &proof)?;
     let owner_signature = current_owner.sign_data(&payload)?;
     let new_owner_signature = new_owner.sign_data(&payload)?;
     let updated = mutation_result(
@@ -1271,7 +1282,9 @@ fn mutation_result(result: RegistryResult) -> anyhow::Result<RegistryRecord> {
         RegistryResult::Rejected { message } => {
             bail!("operação rejeitada pelo registry: {message}")
         }
-        _ => bail!("resposta inesperada do registry para mutação"),
+        RegistryResult::Resolved { .. } => {
+            bail!("resposta inesperada do registry para mutação")
+        }
     }
 }
 
@@ -1389,7 +1402,7 @@ mod tests {
             "expected_version": 0,
         });
         let signature = owner
-            .sign_data(&operation_payload(&nonce, "reserve", proof).unwrap())
+            .sign_data(&operation_payload(&nonce, "reserve", &proof).unwrap())
             .unwrap();
         (
             nonce,
@@ -1421,7 +1434,7 @@ mod tests {
             "expected_version": expected_version,
         });
         let signature = recovery
-            .sign_data(&operation_payload(&nonce, "recover", proof).unwrap())
+            .sign_data(&operation_payload(&nonce, "recover", &proof).unwrap())
             .unwrap();
         (
             nonce,
@@ -1447,7 +1460,7 @@ mod tests {
             "expected_version": expected_version,
         });
         let signature = owner
-            .sign_data(&operation_payload(&nonce, "set_recovery", proof).unwrap())
+            .sign_data(&operation_payload(&nonce, "set_recovery", &proof).unwrap())
             .unwrap();
         (
             nonce,
@@ -1482,7 +1495,7 @@ mod tests {
             "recovery_pubkey_hex": record.recovery_pubkey_hex,
             "expected_version": expected_version,
         });
-        let payload = operation_payload(&nonce, "transfer", proof).unwrap();
+        let payload = operation_payload(&nonce, "transfer", &proof).unwrap();
         (
             nonce,
             RegistryAction::Transfer {
@@ -1737,6 +1750,7 @@ mod tests {
     fn independent_registry_identity_initializations_converge() {
         let dir = scratch();
         let barrier = Arc::new(std::sync::Barrier::new(3));
+        #[allow(clippy::needless_collect)] // Coleta força o spawn antes do barrier.wait().
         let attempts = (0..2)
             .map(|_| {
                 let dir = dir.clone();
@@ -1934,6 +1948,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // Cenário ponta a ponta: assinatura, recuperação e transferência.
     async fn signed_recovery_and_transfer_protocol_roundtrip() {
         let dir = scratch();
         let registry_identity = RepoIdentity::generate(None);

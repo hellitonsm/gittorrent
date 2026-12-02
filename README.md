@@ -126,7 +126,7 @@ precisam de backup separado.
 | `p2pgit status` | Mostra endereço, chave pública, HEAD e aliases. |
 | `p2pgit verify <endereço\|commit.json\|bundle.json\|pasta> [--owner <endereço>] [--chain]` | Verifica o signatário esperado e, com `--chain` ou uma pasta, todo o grafo de origem. Um JSON de commit isolado continua permitindo verificar apenas o snapshot. |
 | `p2pgit export --out <bundle.json>` | Exporta HEAD e ancestrais assinados, sem chaves privadas, para verificar/clonar/criar forks em outra máquina; não substitui um destino existente. |
-| `p2pgit check-binary <arquivo> <md5> [--expected-sha256 <64hex>]` | Valida o MD5 e, quando informado, SHA-256 de um binário baixado contra o manifesto `.binary`. |
+| `p2pgit check-binary <arquivo> [md5] [--expected-sha256 <64hex>]` | Valida MD5/SHA-256; sem MD5 explícito associa o arquivo a `.binary`, usando lock do `fetch-binaries`, `binaries/<file_path>` ou raiz do repositório. Com MD5 explícito a verificação é independente: `.binary` e `binaries.lock` não são sequer lidos, e apenas os checksums informados são validados. Sem MD5 explícito, o lock do `fetch-binaries` é autoritativo somente enquanto seus hashes ainda descrevem o arquivo; registros obsoletos são ignorados e o MD5 do arquivo desempata entradas sobrepostas. Ambiguidade sem lock gera erro. SHA-256 é calculado somente quando há valor esperado. |
 | `p2pgit add-binary <arquivo> [--description ...] [--torrent-infohash <40hex>]` | Registra o binário no manifesto `.binary` com MD5 **e SHA-256** calculados (o binário sai do commit de código puro). |
 | `p2pgit fetch-binaries [--out-dir binaries]` | Baixa via magnet (`aria2c`) os binários com `torrent_infohash` e valida MD5/SHA-256; grava `.p2pgit/binaries.lock`, retorna erro se `failed` e, com `--strict`, também se `skipped`. |
 | `p2pgit add-dep <endereço-ou-alias> --mount deps/crypto [--pin <hash>] [--name <nome>] [--bootstrap <addr>...] [--relay <multiaddr>...]` | Registra uma dependência em `.p2pdeps` fixada por hash (sem `--pin`, resolve o HEAD atual do alvo na DHT). |
@@ -414,6 +414,8 @@ git_torrent add-binary assets/textura.png --description "Textura principal" \
   --torrent-infohash 8a9b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
 git_torrent fetch-binaries          # usa magnet + aria2c; valida MD5/SHA-256
 git_torrent check-binary assets/textura.png d41d8cd98f00b204e9800998ecf8427e
+# sem MD5 explícito, lendo hashes da entrada correspondente em .binary:
+git_torrent check-binary binaries/assets/textura.png
 ```
 
 No clone, binários ausentes viram aviso com a instrução `fetch-binaries`;
@@ -498,7 +500,7 @@ src/
 - Bootstrap padrão lido de `~/.p2pgit/bootstrap.txt` (um multiaddr por linha) ou da flag `--bootstrap`.
 - PRs são assinados pela chave do fork (`PullRequest::create`) e `approve-pr` valida assinatura, destinatário e correspondência autor-do-PR ↔ autor-do-commit antes de aceitar.
 - O hash do commit é canônico (JSON serializado com vetores ordenados, sem assinatura) e cobre todos os campos, inclusive `mount_path` e `torrent_infohash`.
-- `fetch-binaries` valida MD5/SHA-256 após o download e retorna erro em falhas; `check-binary` pode revalidar um arquivo. A disponibilidade do torrent no BitTorrent continua dependente da rede.
+- `fetch-binaries` valida MD5/SHA-256 após o download, grava `output_path` em `.p2pgit/binaries.lock` e retorna erro em falhas; `check-binary` pode revalidar um arquivo, inclusive de `--out-dir` personalizado. A disponibilidade do torrent no BitTorrent continua dependente da rede.
 - O merge assina o snapshot com dois pais: HEAD anterior e commit proposto. A cadeia recebida é persistida antes de publicar o novo HEAD.
 - **Binários via BitTorrent — Fase 2 concluída:** `add-binary` grava MD5 + SHA-256 + infohash no `.binary`; `fetch-binaries` baixa via magnet (`aria2c`) e valida a integridade; o guard do clone verifica `binaries/<file_path>` (ausente → aviso, divergente → bloqueio); `fetch-binaries` grava `binaries.lock` e retorna erro se `failed`.
 - **Dependências `.p2pdeps` — Fase 3 concluída:** `add-dep` fixa um commit por hash (ou resolve o HEAD na DHT); o clone monta cada dependência em `<mount_path>` com recursão (`--depth`) e detecção de ciclo, registrando tudo em `.p2pgit/deps.lock`.

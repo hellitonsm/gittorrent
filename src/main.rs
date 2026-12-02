@@ -25,7 +25,7 @@ use network::{
     DEFAULT_NAMESPACE,
 };
 use repo::{BinaryManifestEntry, Commit, LinkedRepository, PullRequest};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{IsTerminal, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -209,10 +209,11 @@ enum Commands {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Valida MD5 (e SHA-256 quando informado) de um arquivo baixado do manifesto '.binary'
+    /// Valida MD5/SHA-256 de um arquivo; sem MD5 explícito, lê `.binary`
     CheckBinary {
         file: String,
-        expected_md5: String,
+        /// MD5 explícito; se omitido, usa `.binary` para o arquivo
+        expected_md5: Option<String>,
         #[arg(long)]
         expected_sha256: Option<String>,
     },
@@ -541,6 +542,8 @@ impl PendingRecovery {
 }
 
 fn lock_recovery() -> anyhow::Result<fs::File> {
+    use cap_fs_ext::OpenOptionsFollowExt;
+
     let workspace = worktree::open_root(Path::new("."))?;
     let _ = workspace; // opened no-follow; state directory is prepared below
     let root = Path::new(".p2pgit");
@@ -548,7 +551,6 @@ fn lock_recovery() -> anyhow::Result<fs::File> {
     let state =
         worktree::open_existing_root(root)?.context(".p2pgit deve ser um diretório local")?;
     let mut options = cap_std::fs::OpenOptions::new();
-    use cap_fs_ext::OpenOptionsFollowExt;
     options
         .create(true)
         .truncate(false)
@@ -834,23 +836,390 @@ fn write_head(hash: &str) -> anyhow::Result<()> {
     worktree::write_file(&root, Path::new(HEAD_FILE), hash.as_bytes())
 }
 
+fn canonical_check_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join(path)
+}
+
+fn path_ends_with_relative(path: &Path, suffix: &str, case_insensitive: bool) -> bool {
+    let path_components: Vec<_> = path.components().collect();
+    let suffix_components: Vec<_> = Path::new(suffix).components().collect();
+    path_components.len() >= suffix_components.len()
+        && path_components[path_components.len() - suffix_components.len()..]
+            .iter()
+            .zip(suffix_components.iter())
+            .all(|(file, entry)| {
+                if case_insensitive {
+                    file.as_os_str().to_string_lossy().to_lowercase()
+                        == entry.as_os_str().to_string_lossy().to_lowercase()
+                } else {
+                    file == entry
+                }
+            })
+}
+
+fn toggled_ascii_case(name: &std::ffi::OsStr) -> Option<String> {
+    let name = name.to_string_lossy();
+    let mut toggled = String::with_capacity(name.len());
+    let mut changed = false;
+    for character in name.chars() {
+        if !changed && character.is_ascii_alphabetic() {
+            toggled.push(if character.is_ascii_lowercase() {
+                character.to_ascii_uppercase()
+            } else {
+                character.to_ascii_lowercase()
+            });
+            changed = true;
+        } else {
+            toggled.push(character);
+        }
+    }
+    changed.then_some(toggled)
+}
+
+/// Detects case-insensitive resolution by reopening a path component with a
+/// different case. Components without ASCII letters (numeric names) are
+/// skipped until the first probeable one; that component decides the result,
+/// so a case-sensitive directory inside a case-insensitive filesystem is not
+/// mistaken for case-insensitive. Differently cased symlinks are ignored:
+/// they can alias a case-sensitive path and would otherwise produce a false
+/// positive. No file is created or modified by this probe.
+fn filesystem_is_case_insensitive(path: &Path) -> bool {
+    let Ok(canonical) = path.canonicalize() else {
+        return false;
+    };
+    let mut current = canonical.as_path();
+    loop {
+        if let Some(name) = current.file_name().and_then(toggled_ascii_case) {
+            let mut candidate = current.to_path_buf();
+            candidate.set_file_name(name);
+            if candidate
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return false;
+            }
+            return candidate
+                .canonicalize()
+                .is_ok_and(|resolved| resolved == current);
+        }
+        let Some(parent) = current.parent() else {
+            return false;
+        };
+        if parent.as_os_str().is_empty() || parent == current {
+            return false;
+        }
+        current = parent;
+    }
+}
+
+/// Um registro de lock só é autoritativo se ainda descrever o arquivo atual.
+/// `md5`/`sha256` são `None` quando o registro não exige aquele hash ou quando
+/// não foi necessário calculá-lo. `records` já vem filtrado para
+/// `status == "ok"`, `file_path` deste binário e `output_path` canônico igual
+/// ao arquivo sob verificação.
+fn lock_output_matches(
+    records: &[&serde_json::Value],
+    md5: Option<&str>,
+    sha256: Option<&str>,
+) -> bool {
+    records.iter().any(|record| {
+        let md5_ok = record["md5"]
+            .as_str()
+            .is_none_or(|expected| md5.is_some_and(|actual| actual.eq_ignore_ascii_case(expected)));
+        let sha256_ok = record["sha256"]
+            .as_str()
+            .filter(|expected| !expected.is_empty())
+            .is_none_or(|expected| {
+                sha256.is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+            });
+        md5_ok && sha256_ok
+    })
+}
+
+fn ambiguous_check_binary_match<'a>(
+    file: &Path,
+    candidates: &[(u8, &'a BinaryManifestEntry)],
+) -> anyhow::Result<Option<&'a BinaryManifestEntry>> {
+    anyhow::bail!(
+        "manifesto {BINARIES_FILE} é ambíguo para '{}': {}",
+        file.display(),
+        candidates
+            .iter()
+            .map(|(_, entry)| entry.file_path.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn find_check_binary_entry<'a>(
+    binaries: &'a [BinaryManifestEntry],
+    file: &Path,
+    repo_root: &Path,
+    lock: &[serde_json::Value],
+    explicit_md5: bool,
+    content: &[u8],
+) -> anyhow::Result<Option<&'a BinaryManifestEntry>> {
+    if explicit_md5 {
+        // An explicitly supplied checksum was valid before manifest association
+        // existed. No path-based match may add a SHA-256 constraint to it.
+        return Ok(None);
+    }
+    let file = canonical_check_path(file);
+    let repo_root = canonical_check_path(repo_root);
+    let case_insensitive = filesystem_is_case_insensitive(&file);
+
+    // Filtra o lock uma única vez para o output real e indexa os registros
+    // restantes por `file_path`, evitando um scan completo do lock por entrada
+    // do manifesto. Registros sem `file_path` não podem casar com `.binary`.
+    let lock_records: Vec<&serde_json::Value> = lock
+        .iter()
+        .filter(|record| {
+            record["status"].as_str() == Some("ok")
+                && record["output_path"]
+                    .as_str()
+                    .is_some_and(|path| canonical_check_path(Path::new(path)) == file)
+        })
+        .collect();
+    let mut lock_by_file_path: HashMap<&str, Vec<&serde_json::Value>> = HashMap::new();
+    for record in &lock_records {
+        if let Some(file_path) = record["file_path"].as_str() {
+            lock_by_file_path.entry(file_path).or_default().push(record);
+        }
+    }
+
+    // Hashes são independentes e só são calculados se podem decidir algo.
+    // `md5` também serve para desempatar ambiguidade; `sha256` só é necessário
+    // para validar lock, nunca para resolver sobreposição de caminhos.
+    let has_lock_md5 = binaries.iter().any(|binary| {
+        lock_by_file_path
+            .get(binary.file_path.as_str())
+            .is_some_and(|records| {
+                records
+                    .iter()
+                    .any(|record| record["md5"].as_str().is_some())
+            })
+    });
+    let has_lock_sha256 = binaries.iter().any(|binary| {
+        lock_by_file_path
+            .get(binary.file_path.as_str())
+            .is_some_and(|records| {
+                records.iter().any(|record| {
+                    record["sha256"]
+                        .as_str()
+                        .is_some_and(|expected| !expected.is_empty())
+                })
+            })
+    });
+    let mut md5 = has_lock_md5.then(|| repo::compute_md5_hex(content));
+    let sha256 = has_lock_sha256.then(|| repo::compute_sha256_hex(content));
+
+    // Primeiro coletam-se os candidatos, sem exigir hashes. Um manifesto com
+    // várias entradas não implica ambiguidade se só um caminho (ou lock) casa.
+    let candidates: Vec<(u8, &'a BinaryManifestEntry)> = binaries
+        .iter()
+        .filter_map(|binary| {
+            let mut path_score = 0u8;
+            if let Ok(relative) = file.strip_prefix(&repo_root) {
+                let binary_path = Path::new(&binary.file_path);
+                if canonical_check_path(&repo_root.join("binaries").join(binary_path)) == file {
+                    path_score = 80;
+                } else if canonical_check_path(&repo_root.join(binary_path)) == file {
+                    path_score = 70;
+                } else if path_ends_with_relative(relative, &binary.file_path, case_insensitive) {
+                    // Manually placed download under a custom output directory.
+                    let components =
+                        u8::try_from(binary_path.components().count().min(20)).unwrap_or(20);
+                    path_score = 40 + components;
+                }
+            }
+            let lock_records = lock_by_file_path
+                .get(binary.file_path.as_str())
+                .map_or(&[] as &[&serde_json::Value], Vec::as_slice);
+            let score = if lock_output_matches(lock_records, md5.as_deref(), sha256.as_deref()) {
+                // `fetch-binaries` knows the exact download root and output path.
+                100
+            } else {
+                path_score
+            };
+            (score > 0).then_some((score, binary))
+        })
+        .collect();
+
+    // An exact `fetch-binaries` lock record is authoritative and resolves
+    // otherwise overlapping layouts.
+    let authoritative: Vec<_> = candidates
+        .iter()
+        .filter(|(score, _)| *score == 100)
+        .copied()
+        .collect();
+    if authoritative.len() == 1 {
+        return Ok(Some(authoritative[0].1));
+    }
+    if authoritative.len() > 1 {
+        return ambiguous_check_binary_match(&file, &authoritative);
+    }
+
+    // A strong layout match can also be a custom-output match for another
+    // entry (e.g. `binaries/bar/foo` is both `bar/foo` in the download layout
+    // and `foo` downloaded into `binaries/bar`). Every candidate must be
+    // considered together before selecting a single entry.
+    if candidates.len() > 1 {
+        // The file's own MD5 is the strongest evidence of which entry it is:
+        // it resolves collisions when the output was replaced by another
+        // binary from the same manifest. Calculate it only now, after finding
+        // an actual ambiguity; SHA-256 is not needed for this tie-break.
+        let matching_md5 = md5.get_or_insert_with(|| repo::compute_md5_hex(content));
+        let matching: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|(_, binary)| binary.md5_hash.eq_ignore_ascii_case(matching_md5))
+            .collect();
+        if matching.len() == 1 {
+            return Ok(Some(matching[0].1));
+        }
+        if matching.len() > 1 {
+            return ambiguous_check_binary_match(&file, &matching);
+        }
+        return ambiguous_check_binary_match(&file, &candidates);
+    }
+
+    Ok(candidates.into_iter().next().map(|(_, binary)| binary))
+}
+
+fn verify_check_binary_sha256(
+    content: &[u8],
+    manifest_sha256: Option<&str>,
+    explicit_sha256: Option<&str>,
+) -> anyhow::Result<()> {
+    if manifest_sha256.is_none() && explicit_sha256.is_none() {
+        // MD5-only check: avoid a full extra hashing pass over large binaries.
+        return Ok(());
+    }
+    let actual = repo::compute_sha256_hex(content);
+    // An explicit value cannot override a SHA-256 recorded in `.binary`; both must match.
+    for expected_sha256 in manifest_sha256.into_iter().chain(explicit_sha256) {
+        anyhow::ensure!(
+            expected_sha256.len() == 64 && expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            "SHA-256 deve ter 64 caracteres hexadecimais: {expected_sha256}"
+        );
+        anyhow::ensure!(
+            actual.eq_ignore_ascii_case(expected_sha256),
+            "SHA-256 não confere! esperado='{expected_sha256}', obtido='{actual}'. Não execute o arquivo."
+        );
+    }
+    Ok(())
+}
+
 /// Lê um manifesto JSON (`.binary`, `.p2pdeps`, ...). Arquivo ausente vira
 /// lista vazia; JSON corrompido é erro explícito — nunca `unwrap_or_default`,
-/// que apagaria o manifesto na próxima gravação.
+/// que apagaria o manifesto na próxima gravação. Arquivo presente porém
+/// vazio (zero bytes) é JSON inválido, não manifesto ausente.
 fn read_manifest<T: serde::de::DeserializeOwned>(path: &str) -> anyhow::Result<Vec<T>> {
+    read_manifest_with_limit(path, provenance::MAX_OBJECT_BYTES)
+}
+
+/// Locks de `fetch-binaries` podem ser maiores que um objeto: cada registro
+/// bem-sucedido repete `output_path`, `md5` e `sha256`.
+fn read_fetch_lock(path: &str) -> anyhow::Result<Vec<serde_json::Value>> {
+    read_manifest_text(path, provenance::MAX_PROOF_BYTES)?
+        .map_or_else(|| Ok(Vec::new()), |raw| decode_fetch_lock(&raw))
+}
+
+/// Aceita tanto o formato antigo (array com `output_path` por registro) quanto
+/// o formato compacto, que grava `output_dir` uma única vez.
+fn decode_fetch_lock(raw: &str) -> anyhow::Result<Vec<serde_json::Value>> {
+    if raw.trim_start().starts_with('[') {
+        return Ok(serde_json::from_str(raw)?);
+    }
+    let envelope: serde_json::Value = serde_json::from_str(raw)?;
+    let output_dir = envelope["output_dir"]
+        .as_str()
+        .context("lock de fetch sem output_dir")?;
+    let mut results = envelope["results"]
+        .as_array()
+        .context("lock de fetch sem results")?
+        .clone();
+    for record in &mut results {
+        if record["status"].as_str() == Some("ok") && record["output_path"].is_null() {
+            let file_path = record["file_path"].as_str().unwrap_or_default();
+            record["output_path"] = serde_json::json!(Path::new(output_dir).join(file_path));
+        }
+    }
+    Ok(results)
+}
+
+/// Emite o lock dentro do limite do leitor. Se repetir `output_path` estourar
+/// o limite, o diretório é gravado uma vez e reconstruído na leitura.
+fn encode_fetch_lock(results: &[serde_json::Value], out_dir: &str) -> anyhow::Result<Vec<u8>> {
+    let plain = serde_json::to_vec_pretty(results)?;
+    if plain.len() <= provenance::MAX_PROOF_BYTES {
+        return Ok(plain);
+    }
+    let compact: Vec<serde_json::Value> = results
+        .iter()
+        .map(|record| {
+            let mut record = record.clone();
+            if record["status"].as_str() == Some("ok") {
+                if let Some(object) = record.as_object_mut() {
+                    object.remove("output_path");
+                }
+            }
+            record
+        })
+        .collect();
+    let encoded = serde_json::to_vec_pretty(&serde_json::json!({
+        "output_dir": out_dir,
+        "results": compact,
+    }))?;
+    anyhow::ensure!(
+        encoded.len() <= provenance::MAX_PROOF_BYTES,
+        "lock de fetch-binaries excede {} bytes mesmo em formato compacto",
+        provenance::MAX_PROOF_BYTES
+    );
+    Ok(encoded)
+}
+
+fn read_manifest_with_limit<T: serde::de::DeserializeOwned>(
+    path: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<T>> {
+    parse_manifest(read_manifest_text(path, limit)?)
+}
+
+/// Arquivo ausente vira lista vazia; arquivo presente com JSON inválido
+/// (inclusive vazio) é erro explícito, nunca tratado como vazio.
+fn parse_manifest<T: serde::de::DeserializeOwned>(raw: Option<String>) -> anyhow::Result<Vec<T>> {
+    match raw {
+        None => Ok(Vec::new()),
+        Some(raw) => Ok(serde_json::from_str(&raw)?),
+    }
+}
+
+fn read_manifest_text(path: &str, limit: usize) -> anyhow::Result<Option<String>> {
     let path = Path::new(path);
     safe_path::ensure_no_symlink(path)?;
     let root = worktree::open_root(Path::new("."))?;
     let Some(file) = worktree::read_existing_file(&root, path)? else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
+    Ok(Some(read_manifest_text_file(file, limit)?))
+}
+
+fn read_manifest_text_file<R: Read>(file: R, limit: usize) -> anyhow::Result<String> {
     let mut raw = String::new();
-    file.take(provenance::MAX_OBJECT_BYTES as u64 + 1)
-        .read_to_string(&mut raw)?;
-    if raw.len() > provenance::MAX_OBJECT_BYTES {
-        anyhow::bail!("manifesto excede {} bytes", provenance::MAX_OBJECT_BYTES);
+    file.take(limit as u64 + 1).read_to_string(&mut raw)?;
+    if raw.len() > limit {
+        anyhow::bail!("manifesto excede {limit} bytes");
     }
-    Ok(serde_json::from_str(&raw)?)
+    Ok(raw)
 }
 
 /// Salva o commit indexado pelo hash COMPLETO e atualiza o HEAD.
@@ -1079,7 +1448,7 @@ fn apply_files_transactionally(
     let mut applied: Vec<Change> = Vec::new();
     let apply_result = (|| -> anyhow::Result<()> {
         // 2. Publicar arquivos staged.
-        for (staged, (path, _content)) in staged.drain(..).zip(files.iter()) {
+        for (staged, (path, _content)) in staged.into_iter().zip(files.iter()) {
             let dest = PathBuf::from(path);
             let previous = read_existing_bytes(&dir, &dest)?;
             applied.push(Change::Written {
@@ -1458,6 +1827,7 @@ async fn service_shutdown_signal() {
 }
 
 #[tokio::main]
+#[allow(clippy::large_stack_frames, clippy::too_many_lines)]
 async fn main() -> anyhow::Result<()> {
     init_tracing();
     let cli = Cli::parse();
@@ -2193,7 +2563,7 @@ async fn main() -> anyhow::Result<()> {
             )?;
             let pr = PullRequest::create(
                 &id,
-                target_address.clone(),
+                &target_address,
                 proposed,
                 head.clone(),
                 Some(base),
@@ -2541,9 +2911,9 @@ async fn main() -> anyhow::Result<()> {
             info!("Endereço : {}", id.onion_like_address);
             info!("Pubkey   : {}", id.public_key_hex);
             if let Some(h) = read_head()? {
-                info!("HEAD     : {}", h)
+                info!("HEAD     : {}", h);
             } else {
-                info!("HEAD     : (sem commits)")
+                info!("HEAD     : (sem commits)");
             }
             let registry = AliasRegistry::load(Path::new(ALIASES_FILE))?;
             if !registry.records.is_empty() {
@@ -2627,7 +2997,7 @@ async fn main() -> anyhow::Result<()> {
             let parent = out
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
+                .unwrap_or_else(|| Path::new("."));
             let mut file = tempfile::NamedTempFile::new_in(parent)?;
             file.write_all(&bytes)?;
             file.as_file().sync_all()?;
@@ -2641,19 +3011,40 @@ async fn main() -> anyhow::Result<()> {
             expected_sha256,
         } => {
             let content = fs::read(&file)?;
+            let explicit_md5 = expected_md5.is_some();
+            let matching_entry = if explicit_md5 {
+                // Independent verification: don't read `.binary` or the fetch
+                // lock at all — neither can affect the supplied checksum.
+                None
+            } else {
+                let binaries: Vec<BinaryManifestEntry> = read_manifest(BINARIES_FILE)?;
+                worktree::validate_binary_paths(&binaries)?;
+                let lock = read_fetch_lock(".p2pgit/binaries.lock")?;
+                let file_path = Path::new(&file);
+                let repo_root = std::env::current_dir()?.canonicalize()?;
+                find_check_binary_entry(&binaries, file_path, &repo_root, &lock, false, &content)?
+                    .cloned()
+            };
+            let manifest_sha256 = matching_entry
+                .as_ref()
+                .and_then(|entry| entry.sha256_hash.clone());
+            let expected_md5 = if let Some(expected_md5) = expected_md5 {
+                expected_md5
+            } else {
+                matching_entry
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "nenhuma entrada correspondente em {BINARIES_FILE} para '{file}'; informe MD5 explícito"
+                        )
+                    })?
+                    .md5_hash
+            };
             repo::verify_md5(&content, &expected_md5)?;
-            if let Some(expected_sha256) = expected_sha256 {
-                anyhow::ensure!(
-                    expected_sha256.len() == 64
-                        && expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "--expected-sha256 deve ter 64 caracteres hexadecimais"
-                );
-                let actual = repo::compute_sha256_hex(&content);
-                anyhow::ensure!(
-                    actual.eq_ignore_ascii_case(&expected_sha256),
-                    "SHA-256 não confere! esperado='{expected_sha256}', obtido='{actual}'. Não execute o arquivo."
-                );
-            }
+            verify_check_binary_sha256(
+                &content,
+                manifest_sha256.as_deref(),
+                expected_sha256.as_deref(),
+            )?;
             info!("MD5/SHA-256 OK: '{file}' confere com o manifesto '.binary'.");
         }
 
@@ -2747,6 +3138,7 @@ async fn main() -> anyhow::Result<()> {
                     Ok(()) => serde_json::json!({
                         "file_path": bin.file_path,
                         "status": "ok",
+                        "output_path": Path::new(&out_dir).join(&bin.file_path),
                         "md5": bin.md5_hash,
                         "sha256": bin.sha256_hash.clone().unwrap_or_default(),
                     }),
@@ -2762,7 +3154,7 @@ async fn main() -> anyhow::Result<()> {
             worktree::write_file(
                 &repo_root,
                 lock_path,
-                serde_json::to_vec_pretty(&results)?.as_slice(),
+                encode_fetch_lock(&results, &out_dir)?.as_slice(),
             )?;
             info!("Resultados de fetch-binaries salvos em .p2pgit/binaries.lock");
 
@@ -2966,6 +3358,398 @@ mod tests {
             map.insert((*path).to_string(), (*content).to_string());
         }
         Commit::create_signed(id, None, "m".into(), map, vec![], vec![], false).unwrap()
+    }
+
+    fn binary_entry(file_path: &str) -> BinaryManifestEntry {
+        BinaryManifestEntry {
+            file_path: file_path.to_string(),
+            md5_hash: "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            sha256_hash: None,
+            torrent_infohash: None,
+            description: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn check_binary_rejects_ambiguous_overlapping_manifest_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo_root = directory.path().canonicalize().unwrap();
+        let file = repo_root.join("binaries/foo");
+        let binaries = vec![binary_entry("foo"), binary_entry("binaries/foo")];
+
+        assert!(find_check_binary_entry(&binaries, &file, &repo_root, &[], false, b"").is_err());
+        assert!(
+            find_check_binary_entry(&binaries, &file, &repo_root, &[], true, b"")
+                .unwrap()
+                .is_none()
+        );
+
+        let lock = vec![serde_json::json!({
+            "file_path": "binaries/foo",
+            "status": "ok",
+            "output_path": file,
+        })];
+        let selected = find_check_binary_entry(&binaries, &file, &repo_root, &lock, false, b"")
+            .unwrap()
+            .expect("lock resolves ambiguity");
+        assert_eq!(selected.file_path, "binaries/foo");
+    }
+
+    #[test]
+    fn check_binary_rejects_strong_match_overlapping_custom_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo_root = directory.path().canonicalize().unwrap();
+        let file = repo_root.join("binaries/bar/foo");
+        // `bar/foo` matches the download layout, while `foo` could be the same
+        // file downloaded into the custom output directory `binaries/bar`.
+        let binaries = vec![binary_entry("bar/foo"), binary_entry("foo")];
+
+        assert!(find_check_binary_entry(&binaries, &file, &repo_root, &[], false, b"").is_err());
+        assert!(
+            find_check_binary_entry(&binaries, &file, &repo_root, &[], true, b"")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn check_binary_does_not_associate_absolute_paths_outside_repository() {
+        let repository = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let repo_root = repository.path().canonicalize().unwrap();
+        let file = outside.path().canonicalize().unwrap().join("app.exe");
+        let binaries = vec![binary_entry("tmp/app.exe"), binary_entry("app.exe")];
+        let lock = Vec::new();
+
+        assert!(
+            find_check_binary_entry(&binaries, &file, &repo_root, &lock, false, b"")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn check_binary_finds_custom_download_root_from_fetch_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo_root = directory.path().canonicalize().unwrap();
+        let file = repo_root.join("downloads/app.exe");
+        let binaries = vec![binary_entry("app.exe")];
+        let lock = vec![serde_json::json!({
+            "file_path": "app.exe",
+            "status": "ok",
+            "output_path": file,
+        })];
+
+        let selected = find_check_binary_entry(&binaries, &file, &repo_root, &lock, false, b"")
+            .unwrap()
+            .expect("custom download root");
+        assert_eq!(selected.file_path, "app.exe");
+    }
+
+    #[test]
+    fn check_binary_case_sensitivity_follows_filesystem() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo_root = directory.path().canonicalize().unwrap();
+        let upper = repo_root.join("Assets/app.exe");
+        fs::create_dir_all(upper.parent().unwrap()).unwrap();
+        fs::write(&upper, b"app").unwrap();
+        let lower = repo_root.join("assets/app.exe");
+        let binaries = vec![binary_entry("Assets/app.exe")];
+        let lock = Vec::new();
+
+        let selected_upper =
+            find_check_binary_entry(&binaries, &upper, &repo_root, &lock, false, b"").unwrap();
+        assert!(selected_upper.is_some());
+        let selected_lower =
+            find_check_binary_entry(&binaries, &lower, &repo_root, &lock, false, b"").unwrap();
+        assert_eq!(
+            selected_lower.is_some(),
+            canonical_check_path(&lower) == canonical_check_path(&upper)
+        );
+    }
+
+    #[test]
+    fn check_binary_rejects_ambiguous_custom_output_suffixes() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo_root = directory.path().canonicalize().unwrap();
+        let file = repo_root.join("downloads/assets/app");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let binaries = vec![binary_entry("app"), binary_entry("assets/app")];
+
+        assert!(find_check_binary_entry(&binaries, &file, &repo_root, &[], false, b"").is_err());
+        assert!(
+            find_check_binary_entry(&binaries, &file, &repo_root, &[], true, b"")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn check_binary_detects_case_insensitivity_for_numeric_filename() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo_root = directory.path().canonicalize().unwrap();
+        let file = repo_root.join("downloads/ASSETS/123");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"123").unwrap();
+        let binaries = vec![binary_entry("assets/123")];
+
+        let selected =
+            find_check_binary_entry(&binaries, &file, &repo_root, &[], false, b"").unwrap();
+        assert_eq!(
+            selected.is_some(),
+            filesystem_is_case_insensitive(&canonical_check_path(&file))
+        );
+    }
+
+    #[test]
+    fn check_binary_custom_download_suffix_respects_filesystem_case() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo_root = directory.path().canonicalize().unwrap();
+        let file = repo_root.join("downloads/ASSETS/app.exe");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"app").unwrap();
+        let binaries = vec![binary_entry("assets/app.exe")];
+
+        let selected =
+            find_check_binary_entry(&binaries, &file, &repo_root, &[], false, b"").unwrap();
+        assert_eq!(
+            selected.is_some(),
+            filesystem_is_case_insensitive(&canonical_check_path(&file))
+        );
+    }
+
+    #[test]
+    fn check_binary_explicit_md5_does_not_associate_by_unrelated_suffix() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo_root = directory.path().canonicalize().unwrap();
+        let file = repo_root.join("docs/app");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"app").unwrap();
+        let binaries = vec![binary_entry("app")];
+
+        assert!(
+            find_check_binary_entry(&binaries, &file, &repo_root, &[], true, b"")
+                .unwrap()
+                .is_none()
+        );
+        // Sem checksum explícito, o sufixo de saída personalizada continua válido.
+        assert!(
+            find_check_binary_entry(&binaries, &file, &repo_root, &[], false, b"")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn check_binary_detects_case_insensitivity_for_consecutive_numeric_components() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo_root = directory.path().canonicalize().unwrap();
+        let file = repo_root.join("downloads/ASSETS/123/456");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"456").unwrap();
+        let binaries = vec![binary_entry("assets/123/456")];
+
+        let selected =
+            find_check_binary_entry(&binaries, &file, &repo_root, &[], false, b"").unwrap();
+        assert_eq!(
+            selected.is_some(),
+            filesystem_is_case_insensitive(&canonical_check_path(&file))
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn check_binary_case_probe_ignores_differently_cased_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo_root = directory.path().canonicalize().unwrap();
+        let real_dir = repo_root.join("ASSETS");
+        fs::create_dir_all(&real_dir).unwrap();
+        let file = real_dir.join("123");
+        fs::write(&file, b"123").unwrap();
+
+        // A case-insensitive filesystem resolves the toggle target to the
+        // same directory, so this false positive cannot be reproduced there.
+        if filesystem_is_case_insensitive(&canonical_check_path(&file)) {
+            return;
+        }
+        std::os::unix::fs::symlink(&real_dir, repo_root.join("aSSETS")).unwrap();
+
+        assert!(!filesystem_is_case_insensitive(&canonical_check_path(
+            &file
+        )));
+        let binaries = vec![binary_entry("assets/123")];
+        assert!(
+            find_check_binary_entry(&binaries, &file, &repo_root, &[], false, b"")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn check_binary_ignores_lock_that_no_longer_describes_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo_root = directory.path().canonicalize().unwrap();
+        let file = repo_root.join("binaries/bar/foo");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let replaced = b"bar/foo";
+        fs::write(&file, replaced).unwrap();
+
+        let old_content = b"old foo";
+        let stale = vec![serde_json::json!({
+            "file_path": "foo",
+            "status": "ok",
+            "output_path": file,
+            "md5": repo::compute_md5_hex(old_content),
+            "sha256": repo::compute_sha256_hex(old_content),
+        })];
+        let binaries = vec![
+            BinaryManifestEntry {
+                md5_hash: repo::compute_md5_hex(old_content),
+                ..binary_entry("foo")
+            },
+            BinaryManifestEntry {
+                md5_hash: repo::compute_md5_hex(replaced),
+                ..binary_entry("bar/foo")
+            },
+        ];
+
+        let selected =
+            find_check_binary_entry(&binaries, &file, &repo_root, &stale, false, replaced)
+                .unwrap()
+                .expect("stale lock must not select foo");
+        assert_eq!(selected.file_path, "bar/foo");
+
+        let fresh = vec![serde_json::json!({
+            "file_path": "bar/foo",
+            "status": "ok",
+            "output_path": file,
+            "md5": repo::compute_md5_hex(replaced),
+            "sha256": repo::compute_sha256_hex(replaced),
+        })];
+        let selected =
+            find_check_binary_entry(&binaries, &file, &repo_root, &fresh, false, replaced)
+                .unwrap()
+                .expect("fresh lock is authoritative");
+        assert_eq!(selected.file_path, "bar/foo");
+    }
+
+    #[test]
+    fn check_binary_indexes_large_fetch_lock() {
+        const ENTRIES: usize = 5000;
+        let directory = tempfile::tempdir().unwrap();
+        let repo_root = directory.path().canonicalize().unwrap();
+        let output_dir = repo_root.join("downloads");
+        fs::create_dir_all(&output_dir).unwrap();
+        let target_name = format!("file-{}", ENTRIES - 1);
+        let file = output_dir.join(&target_name);
+        fs::write(&file, b"").unwrap();
+
+        let binaries: Vec<BinaryManifestEntry> = (0..ENTRIES)
+            .map(|index| {
+                let name = format!("file-{index}");
+                BinaryManifestEntry {
+                    md5_hash: repo::compute_md5_hex(b""),
+                    ..binary_entry(&name)
+                }
+            })
+            .collect();
+        let lock: Vec<serde_json::Value> = (0..ENTRIES)
+            .map(|index| {
+                let name = format!("file-{index}");
+                serde_json::json!({
+                    "file_path": name,
+                    "status": "ok",
+                    "output_path": output_dir.join(&name),
+                    "md5": repo::compute_md5_hex(b""),
+                    "sha256": repo::compute_sha256_hex(b""),
+                })
+            })
+            .collect();
+
+        let selected = find_check_binary_entry(&binaries, &file, &repo_root, &lock, false, b"")
+            .unwrap()
+            .expect("lock record must match indexed manifest entry");
+        assert_eq!(selected.file_path, target_name);
+    }
+
+    #[test]
+    fn fetch_lock_compacts_output_dirs_within_reader_limit() {
+        let long_dir = format!("{}/", "x".repeat(4000));
+        let results: Vec<serde_json::Value> = (0..3000)
+            .map(|index| {
+                let name = format!("app{index}");
+                serde_json::json!({
+                    "file_path": name,
+                    "status": "ok",
+                    "output_path": Path::new(&long_dir).join(&name),
+                    "md5": "0".repeat(32),
+                    "sha256": "0".repeat(64),
+                })
+            })
+            .collect();
+        assert!(serde_json::to_vec_pretty(&results).unwrap().len() > provenance::MAX_PROOF_BYTES);
+
+        let encoded = encode_fetch_lock(&results, &long_dir).unwrap();
+        assert!(encoded.len() <= provenance::MAX_PROOF_BYTES);
+        let decoded = decode_fetch_lock(&String::from_utf8(encoded).unwrap()).unwrap();
+        assert_eq!(decoded.len(), results.len());
+        assert_eq!(decoded[0]["output_path"], results[0]["output_path"]);
+        assert_eq!(decoded[2999]["output_path"], results[2999]["output_path"]);
+    }
+
+    #[test]
+    fn fetch_lock_reader_accepts_locks_above_object_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("binaries.lock");
+        let padding = "x".repeat(provenance::MAX_OBJECT_BYTES + 1024);
+        let json = serde_json::to_string(&vec![serde_json::json!({
+            "file_path": "app",
+            "status": "ok",
+            "padding": padding,
+        })])
+        .unwrap();
+        assert!(json.len() > provenance::MAX_OBJECT_BYTES);
+        fs::write(&path, &json).unwrap();
+
+        let raw =
+            read_manifest_text_file(fs::File::open(&path).unwrap(), provenance::MAX_PROOF_BYTES)
+                .unwrap();
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert!(read_manifest_text_file(
+            fs::File::open(&path).unwrap(),
+            provenance::MAX_OBJECT_BYTES
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn manifest_distinguishes_missing_from_existing_empty_file() {
+        // Arquivo ausente vira lista vazia.
+        assert!(parse_manifest(None).is_ok_and(|v: Vec<BinaryManifestEntry>| v.is_empty()));
+        // Arquivo presente e lista vazia válida é OK.
+        assert!(
+            parse_manifest::<BinaryManifestEntry>(Some("[]".to_string()))
+                .is_ok_and(|v| v.is_empty())
+        );
+        // Arquivo presente com zero bytes é erro de parse, não lista vazia.
+        assert!(parse_manifest::<BinaryManifestEntry>(Some(String::new())).is_err());
+        // Arquivo presente corrompido é erro de parse.
+        assert!(parse_manifest::<BinaryManifestEntry>(Some("corrompido".to_string())).is_err());
+    }
+
+    #[test]
+    fn check_binary_verifies_manifest_and_explicit_sha256() {
+        let content = b"payload";
+        let actual = repo::compute_sha256_hex(content);
+        let other = "0".repeat(64);
+
+        assert!(verify_check_binary_sha256(content, None, None).is_ok());
+        assert!(verify_check_binary_sha256(content, Some(&actual), Some(&actual)).is_ok());
+        assert!(verify_check_binary_sha256(content, Some(&actual), Some(&other)).is_err());
+        assert!(verify_check_binary_sha256(content, Some(&other), Some(&actual)).is_err());
+        assert!(verify_check_binary_sha256(content, Some(&other), None).is_err());
+        assert!(verify_check_binary_sha256(content, None, Some(&actual)).is_ok());
     }
 
     #[test]

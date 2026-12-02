@@ -73,7 +73,7 @@ fn locked<T>(path: &Path, operation: impl FnOnce() -> anyhow::Result<T>) -> anyh
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let lock_path = path.with_extension("lock");
     let lock = fs::OpenOptions::new()

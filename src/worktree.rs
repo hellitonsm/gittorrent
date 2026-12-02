@@ -86,16 +86,17 @@ pub fn open_root(path: &Path) -> anyhow::Result<Dir> {
 
 pub fn open_existing_root(path: &Path) -> anyhow::Result<Option<Dir>> {
     let path: PathBuf = path.components().collect();
-    let opening = if let Some(name) = path.file_name() {
-        let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
-        Dir::open_ambient_dir(
-            parent.unwrap_or_else(|| Path::new(".")),
-            ambient_authority(),
-        )
-        .and_then(|parent| parent.open_dir_nofollow(name))
-    } else {
-        Dir::open_ambient_dir(&path, ambient_authority())
-    };
+    let opening = path.file_name().map_or_else(
+        || Dir::open_ambient_dir(&path, ambient_authority()),
+        |name| {
+            let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+            Dir::open_ambient_dir(
+                parent.unwrap_or_else(|| Path::new(".")),
+                ambient_authority(),
+            )
+            .and_then(|parent| parent.open_dir_nofollow(name))
+        },
+    );
     match opening {
         Ok(dir) => Ok(Some(dir)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -111,7 +112,7 @@ fn subdirectory(root: &Dir, path: &Path, create: bool) -> anyhow::Result<Option<
             Component::CurDir => continue,
             Component::Normal(name) => name,
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                anyhow::bail!("diretório inválido: {path:?}");
+                anyhow::bail!("diretório inválido: {}", path.display());
             }
         };
         current = match current.open_dir_nofollow(name) {
@@ -128,7 +129,8 @@ fn subdirectory(root: &Dir, path: &Path, create: bool) -> anyhow::Result<Option<
                 current.open_dir_nofollow(name)?
             }
             Err(error) => {
-                return Err(error).with_context(|| format!("diretório inválido: {path:?}"))
+                return Err(error)
+                    .with_context(|| format!("diretório inválido: {}", path.display()))
             }
         };
     }
@@ -168,7 +170,11 @@ fn existing_file(
 ) -> anyhow::Result<Option<cap_std::fs::Metadata>> {
     match dir.symlink_metadata(name) {
         Ok(meta) => {
-            anyhow::ensure!(meta.is_file(), "destino não é um arquivo regular: {name:?}");
+            anyhow::ensure!(
+                meta.is_file(),
+                "destino não é um arquivo regular: {}",
+                name.to_string_lossy()
+            );
             Ok(Some(meta))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -252,7 +258,7 @@ pub fn stage_file(root: &Dir, path: &Path, mut source: impl Read) -> anyhow::Res
     if result.is_err() {
         let _ = dir.remove_file(&temp_name);
     }
-    result.with_context(|| format!("não foi possível gravar {path:?}"))?;
+    result.with_context(|| format!("não foi possível gravar {}", path.display()))?;
     Ok(StagedFile {
         dir,
         temp_name,

@@ -44,7 +44,8 @@ pub fn decode(phrase: &str) -> anyhow::Result<Zeroizing<[u8; 32]>> {
         })?;
         for offset in 0..11 {
             let bit = word * 11 + offset;
-            bits[bit / 8] |= (((index >> (10 - offset)) & 1) as u8) << (7 - bit % 8);
+            let value = u8::try_from((index >> (10 - offset)) & 1)?;
+            bits[bit / 8] |= value << (7 - bit % 8);
         }
     }
     let mut key = Zeroizing::new([0; 32]);
