@@ -13,6 +13,7 @@ mod repo;
 mod safe_path;
 mod sanitizer;
 mod service;
+mod transaction;
 mod trust;
 mod worktree;
 
@@ -25,7 +26,7 @@ use network::{
     DEFAULT_NAMESPACE,
 };
 use repo::{BinaryManifestEntry, Commit, LinkedRepository, PullRequest};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{IsTerminal, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -827,15 +828,6 @@ fn require_head() -> anyhow::Result<String> {
         .ok_or_else(|| anyhow::anyhow!("Nenhum commit local. Execute 'p2pgit commit' primeiro."))
 }
 
-fn write_head(hash: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        provenance::valid_hash(hash),
-        "HEAD deve ser hash completo em hex minúsculo"
-    );
-    let root = worktree::open_root(Path::new("."))?;
-    worktree::write_file(&root, Path::new(HEAD_FILE), hash.as_bytes())
-}
-
 fn canonical_check_path(path: &Path) -> PathBuf {
     if let Ok(canonical) = path.canonicalize() {
         return canonical;
@@ -1222,43 +1214,22 @@ fn read_manifest_text_file<R: Read>(file: R, limit: usize) -> anyhow::Result<Str
     Ok(raw)
 }
 
+/// Lê bytes originais de um arquivo regular sem seguir symlinks.
 /// Salva o commit indexado pelo hash COMPLETO e atualiza o HEAD.
-/// Escrita atômica: salva em .tmp, renomeia, depois atualiza o HEAD.
-fn read_existing_bytes(root: &Dir, path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
-    let Some(mut file) = worktree::read_existing_file(root, path)? else {
-        return Ok(None);
-    };
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut bytes)?;
-    Ok(Some(bytes))
-}
-
-fn restore_optional_file(root: &Dir, path: &Path, previous: Option<&Vec<u8>>) {
-    match previous {
-        Some(bytes) => {
-            let _ = worktree::write_file(root, path, bytes.as_slice());
-        }
-        None => {
-            let _ = worktree::remove_file(root, path);
-        }
-    }
-}
-
-fn save_commit(root: &Dir, commit: &Commit) -> anyhow::Result<String> {
+///
+/// P0 #2: objeto assinado + `HEAD` numa única transação atômica; objeto
+/// escrito antes de `HEAD`; `HEAD` última operação; rollback total + recovery.
+fn save_commit(root: &Dir, root_path: &Path, commit: &Commit) -> anyhow::Result<String> {
     let hash = commit.compute_hash();
-    let head_path = Path::new(HEAD_FILE);
     let record_path = commit_record_path(&hash);
-    worktree::preflight_file(root, head_path)?;
-    worktree::preflight_file(root, &record_path)?;
-    let previous_head = read_existing_bytes(root, head_path)?;
-    let previous_record = read_existing_bytes(root, &record_path)?;
-
-    write_commit_record(root, commit, &hash)?;
-    if let Err(error) = worktree::write_file(root, head_path, hash.as_bytes()) {
-        restore_optional_file(root, &record_path, previous_record.as_ref());
-        restore_optional_file(root, head_path, previous_head.as_ref());
-        return Err(error);
-    }
+    let record_bytes = serde_json::to_vec_pretty(commit)?;
+    let ops = vec![
+        // Objeto primeiro.
+        transaction::Op::write(record_path.to_string_lossy().to_string(), record_bytes),
+        // `HEAD` por último (ponto de commit).
+        transaction::Op::write(HEAD_FILE, hash.clone().into_bytes()),
+    ];
+    transaction::apply_transaction(root, root_path, &ops)?;
     Ok(hash)
 }
 
@@ -1379,6 +1350,165 @@ fn detect_conflicts(local_head: &Commit, base: &Commit, proposed: &Commit) -> Ve
     conflicts
 }
 
+/// Leitores sincronizam com transações ativas e recuperam pendências antes de
+/// expor `HEAD`/objetos: sem isso, um crash após escrever `HEAD` (mas antes de
+/// marcar `committed`) faria `log`/`show`/`status`/`export`/`create-pr`
+/// publicar um commit que o próximo comando mutante reverteria. O guard é
+/// retornado para permanecer ativo durante toda a leitura do chamador.
+fn recover_for_readers(root: &Dir, root_path: &Path) -> anyhow::Result<Option<std::fs::File>> {
+    let lock = match worktree::lock_repository(root) {
+        Ok(lock) => {
+            transaction::recover_pending(root, root_path)?;
+            worktree::downgrade_repository_lock(&lock)?;
+            return Ok(Some(lock));
+        }
+        Err(error) => error,
+    };
+
+    let Some(read_lock) = worktree::lock_repository_read_only(root).map_err(|_| lock)? else {
+        anyhow::ensure!(
+            !transaction::has_pending(root)?,
+            "Transação pendente requer acesso de escrita para recuperação"
+        );
+        return Ok(None);
+    };
+    if !transaction::has_pending(root)? {
+        return Ok(Some(read_lock));
+    }
+
+    drop(read_lock);
+    let lock = worktree::lock_repository(root)
+        .context("Transação pendente requer acesso de escrita para recuperação")?;
+    transaction::recover_pending(root, root_path)?;
+    worktree::downgrade_repository_lock(&lock)?;
+    Ok(Some(lock))
+}
+
+/// P0 #1: antes de substituir/remover arquivos, compara a árvore de trabalho
+/// com o `HEAD` atual e recusa conflitos com alterações locais ou arquivos
+/// não rastreados.
+///
+/// Conflito quando um caminho que o `checkout` vai sobrescrever/remover:
+/// - tem conteúdo local diferente do `HEAD` (alteração local);
+/// - é arquivo não rastreado (não existe no `HEAD`) que seria sobrescrito;
+/// - está ausente localmente mas é rastreado (exclusão local);
+/// - ou não pode ser lido com segurança (symlink, hardlink, não-regular).
+///
+/// `.p2pgit` nunca é tocado; `.binary`/`.p2pdeps` são metadados reservados do
+/// repositório comparados semanticamente com o `HEAD` atual. Nenhum arquivo é
+/// modificado por esta verificação.
+fn checkout_safety(root: &Dir, current: Option<&Commit>, target: &Commit) -> anyhow::Result<()> {
+    let mut conflicts: BTreeSet<String> = BTreeSet::new();
+
+    // Caminhos que serão sobrescritos.
+    let mut writes: BTreeSet<String> = target.files.keys().cloned().collect();
+    writes.insert(BINARIES_FILE.to_string());
+    writes.insert(DEPS_FILE.to_string());
+
+    // Caminhos que serão removidos (rastreados no HEAD atual, ausentes no alvo).
+    let mut removals: BTreeSet<String> = BTreeSet::new();
+    if let Some(cur) = current {
+        for path in cur.files.keys() {
+            if !target.files.contains_key(path) {
+                removals.insert(path.clone());
+            }
+        }
+    }
+
+    for path in &writes {
+        match read_working_bytes(root, path) {
+            Ok(Some(cur_bytes)) => {
+                if !working_matches_head(current, path, &cur_bytes) {
+                    conflicts.insert(path.clone());
+                }
+            }
+            Ok(None) => {
+                // Caminho não existe localmente. Conflito se é rastreado no
+                // HEAD atual (exclusão local que checkout descartaria).
+                // Manifesto ausente equivale a lista vazia (`read_manifest`),
+                // então ausência só é conflito quando o HEAD tem entradas.
+                let tracked = match path.as_str() {
+                    BINARIES_FILE => current.is_some_and(|c| !c.external_binaries.is_empty()),
+                    DEPS_FILE => current.is_some_and(|c| !c.linked_repos.is_empty()),
+                    _ => current.is_some_and(|c| c.files.contains_key(path.as_str())),
+                };
+                if tracked {
+                    conflicts.insert(path.clone());
+                }
+            }
+            Err(_) => {
+                // symlink, hardlink, não-regular, diretório no lugar de arquivo...
+                conflicts.insert(path.clone());
+            }
+        }
+    }
+
+    for path in &removals {
+        match read_working_bytes(root, path) {
+            Ok(Some(cur_bytes)) => {
+                let baseline = current
+                    .and_then(|c| c.files.get(path).map(String::as_bytes).map(<[u8]>::to_vec));
+                if baseline.as_deref() != Some(cur_bytes.as_slice()) {
+                    conflicts.insert(path.clone());
+                }
+            }
+            // Já removido localmente: a exclusão local seria confirmada/discardada.
+            // symlink, hardlink, não-regular, diretório no lugar de arquivo...
+            Ok(None) | Err(_) => {
+                conflicts.insert(path.clone());
+            }
+        }
+    }
+
+    anyhow::ensure!(
+        conflicts.is_empty(),
+        "checkout recusado: conflitos com alterações locais ou arquivos não rastreados: {}",
+        conflicts.iter().cloned().collect::<Vec<_>>().join(", ")
+    );
+    Ok(())
+}
+
+/// `true` se o conteúdo local em `path` coincide com a versão do `HEAD` atual.
+fn working_matches_head(current: Option<&Commit>, path: &str, cur_bytes: &[u8]) -> bool {
+    let Some(cur) = current else {
+        // Sem HEAD: qualquer arquivo em um caminho sobrescrito é não rastreado.
+        return false;
+    };
+    match path {
+        BINARIES_FILE => {
+            manifest_semantic_eq::<Vec<BinaryManifestEntry>>(cur_bytes, &cur.external_binaries)
+        }
+        DEPS_FILE => manifest_semantic_eq::<Vec<LinkedRepository>>(cur_bytes, &cur.linked_repos),
+        _ => cur
+            .files
+            .get(path)
+            .is_some_and(|baseline| baseline.as_bytes() == cur_bytes),
+    }
+}
+
+fn manifest_semantic_eq<T>(cur_bytes: &[u8], baseline: &T) -> bool
+where
+    T: serde::de::DeserializeOwned + PartialEq,
+{
+    serde_json::from_slice::<T>(cur_bytes).is_ok_and(|value| &value == baseline)
+}
+
+fn read_working_bytes(root: &Dir, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    match worktree::read_existing_file(root, Path::new(path))? {
+        Some(file) => {
+            let mut bytes = Vec::new();
+            file.take((provenance::MAX_OBJECT_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            anyhow::ensure!(
+                bytes.len() <= provenance::MAX_OBJECT_BYTES,
+                "arquivo de trabalho excede o limite de leitura"
+            );
+            Ok(Some(bytes))
+        }
+        None => Ok(None),
+    }
+}
+
 /// Merge 3-way trivial por arquivo: para cada caminho, se só um lado mudou
 /// desde a base, ganha esse lado; se ambos mudaram igual, tanto faz; se ambos
 /// mudaram diferente, é conflito (o chamador já recusou antes).
@@ -1408,114 +1538,6 @@ fn merge_trees(base: &Commit, ours: &Commit, theirs: &Commit) -> BTreeMap<String
         }
     }
     merged
-}
-
-/// Aplica arquivos usando `worktree::StagedFile`, com rollback em caso de falha.
-/// (Não há transação atômica global no filesystem; `HEAD`/manifests são publicados depois.)
-fn apply_files_transactionally(
-    root: &Path,
-    files: &BTreeMap<String, String>,
-    previous_files: Option<&BTreeMap<String, String>>,
-    remove_removed: bool,
-) -> anyhow::Result<()> {
-    #[derive(Debug)]
-    enum Change {
-        Written {
-            dest: PathBuf,
-            previous: Option<Vec<u8>>,
-        },
-        Removed {
-            dest: PathBuf,
-            previous: Vec<u8>,
-        },
-    }
-
-    safe_path::ensure_no_symlink(root)?;
-    let dir = worktree::open_root(root)?;
-
-    // 1. Stagear TUDO antes de tocar na árvore real. `stage_file` usa cap-std no-follow.
-    let mut staged = Vec::new();
-    for (path, content) in files {
-        safe_path::validate_relative_path(path)?;
-        let _ = safe_path::safe_output_join(root, path)?;
-        staged.push(worktree::stage_file(
-            &dir,
-            Path::new(path),
-            content.as_bytes(),
-        )?);
-    }
-
-    let mut applied: Vec<Change> = Vec::new();
-    let apply_result = (|| -> anyhow::Result<()> {
-        // 2. Publicar arquivos staged.
-        for (staged, (path, _content)) in staged.into_iter().zip(files.iter()) {
-            let dest = PathBuf::from(path);
-            let previous = read_existing_bytes(&dir, &dest)?;
-            applied.push(Change::Written { dest, previous });
-            staged.publish()?;
-        }
-
-        // 3. Remover arquivos que existiam antes e não estão mais no commit.
-        if remove_removed {
-            if let Some(previous_files) = previous_files {
-                for path in previous_files.keys() {
-                    if files.contains_key(path) {
-                        continue;
-                    }
-                    safe_path::validate_relative_path(path)?;
-                    let dest = PathBuf::from(path);
-                    if let Some(previous) = read_existing_bytes(&dir, &dest)? {
-                        applied.push(Change::Removed {
-                            dest: dest.clone(),
-                            previous,
-                        });
-                        worktree::remove_file(&dir, &dest)?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    })();
-
-    if let Err(error) = apply_result {
-        for change in applied.iter().rev() {
-            match change {
-                Change::Written { dest, previous } => {
-                    restore_optional_file(&dir, dest, previous.as_ref());
-                }
-                Change::Removed { dest, previous } => {
-                    let _ = worktree::write_file(&dir, dest, previous.as_slice());
-                }
-            }
-        }
-        return Err(error);
-    }
-
-    Ok(())
-}
-
-/// Grava manifestos `.binary`/`.p2pdeps` com rollback em caso de falha.
-fn apply_manifest_transactionally(root: &Path, manifests: &[(&str, String)]) -> anyhow::Result<()> {
-    safe_path::ensure_no_symlink(root)?;
-    let dir = worktree::open_root(root)?;
-    let mut applied: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
-    let result = (|| -> anyhow::Result<()> {
-        for (name, content) in manifests {
-            safe_path::validate_relative_path(name)?;
-            let dest = PathBuf::from(name);
-            let previous = read_existing_bytes(&dir, &dest)?;
-            applied.push((dest.clone(), previous));
-            worktree::write_file(&dir, &dest, content.as_bytes())?;
-        }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        for (dest, previous) in applied.iter().rev() {
-            restore_optional_file(&dir, dest, previous.as_ref());
-        }
-        return Err(error);
-    }
-    Ok(())
 }
 
 fn merge_manifest<T: PartialEq + Clone>(
@@ -1561,9 +1583,37 @@ struct MountContext<'a> {
 
 /// Cada dependência é resolvida na DHT e gravada no `mount_path`; falhas individuais são registradas.
 #[cfg(feature = "network")]
+/// Caminho ambiente do ponto de montagem da dependência.
+fn mount_path_for(dep: &LinkedRepository, root_path: &Path) -> PathBuf {
+    root_path.join(&dep.mount_path)
+}
+
+/// Monta uma dependência resolvida no `mount_path`, sob o lock do próprio
+/// repositório montado (o lock do pai não protege o mount).
+#[cfg(feature = "network")]
+fn mount_resolved_dependency(
+    dep: &LinkedRepository,
+    root: &Dir,
+    root_path: &Path,
+    commit: &Commit,
+) -> anyhow::Result<(Dir, std::fs::File)> {
+    let mount = worktree::open_mount(root, Path::new(&dep.mount_path))?;
+    let mount_lock = worktree::lock_repository(&mount)?;
+    transaction::recover_pending(&mount, &root_path.join(&dep.mount_path))?;
+    network::validate_existing_binaries(commit, Some(&mount))?;
+    let hash = commit.compute_hash();
+    worktree::preflight_file(&mount, Path::new(HEAD_FILE))?;
+    worktree::preflight_file(&mount, &commit_record_path(&hash))?;
+    write_commit_files(&mount, commit)?;
+    save_commit(&mount, &root_path.join(&dep.mount_path), commit)?;
+    Ok((mount, mount_lock))
+}
+
+#[cfg(feature = "network")]
 async fn mount_dependencies(
     head: &Commit,
     root: &Dir,
+    root_path: &Path,
     options: MountOptions<'_>,
     context: &mut MountContext<'_>,
 ) -> anyhow::Result<()> {
@@ -1598,18 +1648,9 @@ async fn mount_dependencies(
         .await
         {
             Ok((address, commit)) => {
-                let mounted = (|| -> anyhow::Result<Dir> {
-                    let mount = worktree::open_mount(root, Path::new(&dep.mount_path))?;
-                    network::validate_existing_binaries(&commit, Some(&mount))?;
-                    let hash = commit.compute_hash();
-                    worktree::preflight_file(&mount, Path::new(HEAD_FILE))?;
-                    worktree::preflight_file(&mount, &commit_record_path(&hash))?;
-                    write_commit_files(&mount, &commit)?;
-                    save_commit(&mount, &commit)?;
-                    Ok(mount)
-                })();
-                let mount = match mounted {
-                    Ok(mount) => mount,
+                let mounted = mount_resolved_dependency(dep, root, root_path, &commit);
+                let (mount, _mount_lock) = match mounted {
+                    Ok(pair) => pair,
                     Err(error) => {
                         context.resolved.push(serde_json::json!({
                             "name": dep.name,
@@ -1638,9 +1679,11 @@ async fn mount_dependencies(
                     commit.files.len()
                 );
                 if options.depth > 1 {
+                    let nested_root = mount_path_for(dep, root_path);
                     Box::pin(mount_dependencies(
                         &commit,
                         &mount,
+                        &nested_root,
                         MountOptions {
                             depth: options.depth - 1,
                             ..options
@@ -1720,9 +1763,11 @@ fn install_verified_binary(
 /// Resolve `bootstrap` (padrão `~/.p2pgit/bootstrap.txt`), monta as
 /// dependências `.p2pdeps` do clone e grava `.p2pgit/deps.lock`.
 #[cfg(feature = "network")]
+#[allow(clippy::too_many_arguments)]
 async fn mount_cloned_dependencies(
     head: &Commit,
     root: &Dir,
+    root_path: &Path,
     bootstrap: &[String],
     relays: &[String],
     policy: GuardPolicy,
@@ -1745,6 +1790,7 @@ async fn mount_cloned_dependencies(
     mount_dependencies(
         head,
         root,
+        root_path,
         MountOptions {
             bootstrap: &boot,
             relays,
@@ -2248,8 +2294,11 @@ async fn main() -> anyhow::Result<()> {
         } => {
             let id = read_identity()?;
 
-            let root = worktree::open_root(Path::new("."))?;
+            let root_path = Path::new(".");
+            let root = worktree::open_root(root_path)?;
             let _operation_lock = worktree::lock_repository(&root)?;
+            // P0 #2: recupera transação interrompida antes de ler a árvore.
+            transaction::recover_pending(&root, root_path)?;
             let previous = provenance::local_head(&root)?;
             let mut ancestry = match &previous {
                 Some(head) => provenance::load_graph(&root, head)?,
@@ -2279,7 +2328,7 @@ async fn main() -> anyhow::Result<()> {
             }
             provenance::validate_graph(&commit, &ancestry)?;
             worktree::validate_commit_paths(&commit)?;
-            let hash = save_commit(&root, &commit)?;
+            let hash = save_commit(&root, root_path, &commit)?;
             info!("Commit criado e assinado! Hash: {}", hash);
             info!(
                 "Pronto para semear (seed) via DHT/Torrent: .p2pgit/commit_{}.json",
@@ -2288,7 +2337,9 @@ async fn main() -> anyhow::Result<()> {
         }
 
         Commands::Log => {
-            let root = worktree::open_root(Path::new("."))?;
+            let root_path = Path::new(".");
+            let root = worktree::open_root(root_path)?;
+            let _reader_lock = recover_for_readers(&root, root_path)?;
             let head = provenance::local_head(&root)?.context("Sem commits")?;
             let ancestry = provenance::load_graph(&root, &head)?;
             let graph = provenance::validate_graph(&head, &ancestry)?;
@@ -2312,6 +2363,9 @@ async fn main() -> anyhow::Result<()> {
         }
 
         Commands::Show { hash } => {
+            let root_path = Path::new(".");
+            let root = worktree::open_root(root_path)?;
+            let _reader_lock = recover_for_readers(&root, root_path)?;
             let prefix = match hash {
                 Some(h) => h,
                 None => require_head()?,
@@ -2333,32 +2387,79 @@ async fn main() -> anyhow::Result<()> {
 
         Commands::Checkout { hash } => {
             let policy = resolve_policy(cli.strict, cli.yes);
-            let commit = load_commit(&hash)?;
 
-            let root = worktree::open_root(Path::new("."))?;
+            let root_path = Path::new(".");
+            let root = worktree::open_root(root_path)?;
             let _operation_lock = worktree::lock_repository(&root)?;
+            // P0 #2: recupera ANTES de resolver/carregar o commit. Um commit
+            // gravado por transação interrompida pode ser removido pelo
+            // rollback; carregá-lo antes deixaria HEAD apontando para objeto
+            // inexistente.
+            transaction::recover_pending(&root, root_path)?;
+
+            // Só agora o hash pedido é resolvido e o objeto carregado.
+            let commit = load_commit(&hash)?;
             provenance::load_graph(&root, &commit)?;
             // Restaura apenas código assinado e inspecionado.
             client_download_guard(&commit, policy)?;
 
-            let files = commit.files.clone();
+            // HEAD atual (antes de qualquer mutação) para comparar trabalho local.
+            let current = provenance::local_head(&root)?;
+
+            // P0 #1: recusa conflitos com alterações locais ou arquivos não
+            // rastreados ANTES de substituir/remover qualquer arquivo.
+            checkout_safety(&root, current.as_ref(), &commit)?;
+
+            let full = commit.compute_hash();
             let binary_manifest = serde_json::to_string_pretty(&commit.external_binaries)?;
             let deps_manifest = serde_json::to_string_pretty(&commit.linked_repos)?;
-            let write_root = std::env::current_dir()?;
-            let previous_files = provenance::local_head(&root)?.map(|c| c.files);
-            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                apply_files_transactionally(&write_root, &files, previous_files.as_ref(), true)?;
-                apply_manifest_transactionally(
-                    &write_root,
-                    &[(BINARIES_FILE, binary_manifest), (DEPS_FILE, deps_manifest)],
-                )?;
-                Ok(())
-            })
-            .await??;
-            let full = commit.compute_hash();
-            write_head(&full)?;
+
+            // P0 #2: uma única transação global. Arquivos + manifestos +
+            // `.binary`/`.p2pdeps` + `HEAD`. `HEAD` é a última operação.
+            let mut ops: Vec<transaction::Op> = Vec::new();
+
+            // Remoções primeiro (arquivos no HEAD atual ausentes no alvo).
+            if let Some(previous) = current.as_ref() {
+                for path in previous.files.keys() {
+                    if !commit.files.contains_key(path)
+                        && path != BINARIES_FILE
+                        && path != DEPS_FILE
+                        && safe_path::validate_relative_path(path).is_ok()
+                    {
+                        ops.push(transaction::Op::remove(path.clone()));
+                    }
+                }
+            }
+
+            // Arquivos de trabalho do commit. `validate_output_relative_path`
+            // mantém a proteção de destino reservado (ex.: `.p2pgitignore`).
+            worktree::validate_commit_paths(&commit)?;
+            for (path, content) in &commit.files {
+                safe_path::validate_output_relative_path(path)?;
+                ops.push(transaction::Op::write(
+                    path.clone(),
+                    content.clone().into_bytes(),
+                ));
+            }
+
+            // Manifestos. `.binary`/`.p2pdeps` não são validados como caminho
+            // de commit; são metadados reservados do repositório.
+            ops.push(transaction::Op::write(
+                BINARIES_FILE,
+                binary_manifest.into_bytes(),
+            ));
+            ops.push(transaction::Op::write(
+                DEPS_FILE,
+                deps_manifest.into_bytes(),
+            ));
+
+            // `HEAD` por último (ponto de commit).
+            ops.push(transaction::Op::write(HEAD_FILE, full.clone().into_bytes()));
+
+            transaction::apply_transaction(&root, root_path, &ops)?;
+
             info!(
-                "Checkout do commit {} concluído (HEAD detached). Arquivos não commitados podem ter sido sobrescritos.",
+                "Checkout do commit {} concluído (HEAD detached). Trabalho local protegido; operação atômica.",
                 &full[..12]
             );
         }
@@ -2384,6 +2485,11 @@ async fn main() -> anyhow::Result<()> {
                 let chain = bundle.ancestry.clone();
                 client_download_guard_at(&commit, policy, out_path)?;
                 let root = worktree::open_root(out_path)?;
+                // Lock ANTES da recuperação: um processo concorrente pode ter
+                // uma transação viva aqui; sem o lock a trataríamos como
+                // interrompida e reverteríamos arquivos/journal dele.
+                let _destination_lock = worktree::lock_repository(&root)?;
+                transaction::recover_pending(&root, out_path)?;
                 prepare_state_directory(&out_path.join(".p2pgit"))?;
                 #[cfg(feature = "network")]
                 if depth > 0 {
@@ -2411,12 +2517,14 @@ async fn main() -> anyhow::Result<()> {
                     Path::new(DEPS_FILE),
                     serde_json::to_string_pretty(&commit.linked_repos)?.as_bytes(),
                 )?;
-                save_commit(&root, &commit)?;
+                save_commit(&root, out_path, &commit)?;
 
                 // Fase 3: monta dependências (a DHT continua disponível).
                 #[cfg(feature = "network")]
-                mount_cloned_dependencies(&commit, &root, &bootstrap, &relays, policy, depth)
-                    .await?;
+                mount_cloned_dependencies(
+                    &commit, &root, out_path, &bootstrap, &relays, policy, depth,
+                )
+                .await?;
                 #[cfg(not(feature = "network"))]
                 let _ = (depth, relays);
                 return Ok(());
@@ -2463,6 +2571,9 @@ async fn main() -> anyhow::Result<()> {
                         // Guard de segurança com base no diretório de saída.
                         client_download_guard_at(&fetched.head, policy, out_path)?;
                         let root = worktree::open_root(out_path)?;
+                        // Lock antes da recuperação (mesmo motivo do caminho local).
+                        let _destination_lock = worktree::lock_repository(&root)?;
+                        transaction::recover_pending(&root, out_path)?;
                         let head_hash = fetched.head.compute_hash();
                         worktree::preflight_file(&root, Path::new(HEAD_FILE))?;
                         worktree::preflight_file(&root, &commit_record_path(&head_hash))?;
@@ -2479,7 +2590,7 @@ async fn main() -> anyhow::Result<()> {
                         for commit in fetched.chain.iter().rev() {
                             write_commit_record(&root, commit, &commit.compute_hash())?;
                         }
-                        save_commit(&root, &fetched.head)?;
+                        save_commit(&root, out_path, &fetched.head)?;
                         info!(
                             "Clonado da DHT: {} ({} commit(s) no histórico).",
                             fetched.address,
@@ -2489,6 +2600,7 @@ async fn main() -> anyhow::Result<()> {
                         mount_cloned_dependencies(
                             &fetched.head,
                             &root,
+                            out_path,
                             &boot,
                             &relays,
                             policy,
@@ -2510,11 +2622,15 @@ async fn main() -> anyhow::Result<()> {
             let bundle = provenance::read_bundle(&commit_path)?;
             client_download_guard_at(&bundle.head, policy, out_path)?;
             let root = worktree::open_root(out_path)?;
+            let _destination_lock = worktree::lock_repository(&root)?;
+            // Recupera ANTES de qualquer escrita (como nos outros caminhos),
+            // senão o recovery poderia desfazer os arquivos recém-clonados.
+            transaction::recover_pending(&root, out_path)?;
             for ancestor in &bundle.ancestry {
                 write_commit_record(&root, ancestor, &ancestor.compute_hash())?;
             }
             write_clone(&root, out_path, &bundle.head)?;
-            save_commit(&root, &bundle.head)?;
+            save_commit(&root, out_path, &bundle.head)?;
         }
 
         Commands::CreatePr {
@@ -2523,15 +2639,33 @@ async fn main() -> anyhow::Result<()> {
             bootstrap,
             relays,
         } => {
-            let id = read_identity()?;
-
-            let registry = AliasRegistry::load(Path::new(ALIASES_FILE))?;
-            let target_address = if provenance::address_key(&target_address).is_ok() {
+            let root_path = Path::new(".");
+            let root = worktree::open_root(root_path)?;
+            let (id, local_target, head, proposed, ancestry) = {
+                let _reader_lock = recover_for_readers(&root, root_path)?;
+                let id = read_identity()?;
+                let registry = AliasRegistry::load(Path::new(ALIASES_FILE))?;
+                let local_target = if provenance::address_key(&target_address).is_ok() {
+                    Some(target_address.clone())
+                } else if let Some(record) =
+                    registry.resolve(&target_address, DEFAULT_CLIENT_NAMESPACE)
+                {
+                    anyhow::ensure!(record.is_valid(), "Alias local inválido");
+                    Some(record.target_address.clone())
+                } else {
+                    None
+                };
+                let head = require_head()?;
+                let proposed = load_commit(&head)?;
+                anyhow::ensure!(
+                    proposed.author_pubkey == id.public_key_hex && proposed.origin.is_some(),
+                    "Faça um commit no fork com o protocolo atual antes de criar o PR"
+                );
+                let ancestry = provenance::load_graph(&root, &proposed)?;
+                (id, local_target, head, proposed, ancestry)
+            };
+            let target_address = if let Some(target_address) = local_target {
                 target_address
-            } else if let Some(record) = registry.resolve(&target_address, DEFAULT_CLIENT_NAMESPACE)
-            {
-                anyhow::ensure!(record.is_valid(), "Alias local inválido");
-                record.target_address.clone()
             } else {
                 #[cfg(feature = "network")]
                 {
@@ -2545,14 +2679,6 @@ async fn main() -> anyhow::Result<()> {
                 #[cfg(not(feature = "network"))]
                 anyhow::bail!("Destino não é um endereço ou alias local válido");
             };
-            let head = require_head()?;
-            let proposed = load_commit(&head)?;
-            anyhow::ensure!(
-                proposed.author_pubkey == id.public_key_hex && proposed.origin.is_some(),
-                "Faça um commit no fork com o protocolo atual antes de criar o PR"
-            );
-            let root = worktree::open_root(Path::new("."))?;
-            let ancestry = provenance::load_graph(&root, &proposed)?;
             let base = fork_point(
                 &proposed,
                 &ancestry,
@@ -2629,8 +2755,10 @@ async fn main() -> anyhow::Result<()> {
             }
             client_download_guard(&pr.proposed_commit, policy)?;
 
-            let root = worktree::open_root(Path::new("."))?;
+            let root_path = Path::new(".");
+            let root = worktree::open_root(root_path)?;
             let _operation_lock = worktree::lock_repository(&root)?;
+            transaction::recover_pending(&root, root_path)?;
             let current =
                 provenance::local_head(&root)?.context("Repositório de destino sem HEAD")?;
             anyhow::ensure!(
@@ -2712,17 +2840,6 @@ async fn main() -> anyhow::Result<()> {
             worktree::preflight_commit(&root, &merged_commit)?;
             let hash = merged_commit.compute_hash();
             let record = serde_json::to_vec_pretty(&merged_commit)?;
-            let mut staged_ancestors = Vec::new();
-            for (ancestor_hash, ancestor) in &objects {
-                staged_ancestors.push(worktree::stage_file(
-                    &root,
-                    &commit_record_path(ancestor_hash),
-                    serde_json::to_vec(ancestor)?.as_slice(),
-                )?);
-            }
-            let staged_record =
-                worktree::stage_file(&root, &commit_record_path(&hash), record.as_slice())?;
-            let staged_head = worktree::stage_file(&root, Path::new(HEAD_FILE), hash.as_bytes())?;
             // Refuse to discard uncommitted tracked contents or manifest edits.
             for (path, content) in &current.files {
                 let mut file = worktree::read_existing_file(&root, Path::new(path))?
@@ -2745,52 +2862,54 @@ async fn main() -> anyhow::Result<()> {
                 local_bins == current.external_binaries && local_deps == current.linked_repos,
                 "Manifestos locais alterados sem commit"
             );
-            let mut staged_files = Vec::new();
-            for (path, content) in &merged_commit.files {
+            for path in merged_commit.files.keys() {
                 if !current.files.contains_key(path) {
                     anyhow::ensure!(
                         worktree::read_existing_file(&root, Path::new(path))?.is_none(),
                         "Arquivo local não rastreado seria substituído: {path}"
                     );
                 }
-                staged_files.push(worktree::stage_file(
-                    &root,
-                    Path::new(path),
-                    content.as_bytes(),
-                )?);
             }
-            staged_files.push(worktree::stage_file(
-                &root,
-                Path::new(BINARIES_FILE),
-                serde_json::to_vec(&merged_commit.external_binaries)?.as_slice(),
-            )?);
-            staged_files.push(worktree::stage_file(
-                &root,
-                Path::new(DEPS_FILE),
-                serde_json::to_vec(&merged_commit.linked_repos)?.as_slice(),
-            )?);
+
+            // P0 #2: uma única transação global. Ancestrais + objeto + arquivos
+            // + `.binary`/`.p2pdeps` + remoções + `HEAD`. `HEAD` por último.
+            let mut ops: Vec<transaction::Op> = Vec::new();
+            for (ancestor_hash, ancestor) in &objects {
+                ops.push(transaction::Op::write(
+                    commit_record_path(ancestor_hash)
+                        .to_string_lossy()
+                        .to_string(),
+                    serde_json::to_vec(ancestor)?,
+                ));
+            }
+            ops.push(transaction::Op::write(
+                commit_record_path(&hash).to_string_lossy().to_string(),
+                record,
+            ));
+            for (path, content) in &merged_commit.files {
+                ops.push(transaction::Op::write(
+                    path.clone(),
+                    content.clone().into_bytes(),
+                ));
+            }
+            ops.push(transaction::Op::write(
+                BINARIES_FILE,
+                serde_json::to_vec(&merged_commit.external_binaries)?,
+            ));
+            ops.push(transaction::Op::write(
+                DEPS_FILE,
+                serde_json::to_vec(&merged_commit.linked_repos)?,
+            ));
             for path in current
                 .files
                 .keys()
                 .filter(|path| !merged_commit.files.contains_key(*path))
             {
                 worktree::preflight_file(&root, Path::new(path))?;
+                ops.push(transaction::Op::remove(path.clone()));
             }
-            for staged in staged_ancestors {
-                staged.publish()?;
-            }
-            staged_record.publish()?;
-            for staged in staged_files {
-                staged.publish()?;
-            }
-            for path in current
-                .files
-                .keys()
-                .filter(|path| !merged_commit.files.contains_key(*path))
-            {
-                worktree::remove_file(&root, Path::new(path))?;
-            }
-            staged_head.publish()?;
+            ops.push(transaction::Op::write(HEAD_FILE, hash.clone().into_bytes()));
+            transaction::apply_transaction(&root, root_path, &ops)?;
             info!("PR aprovado! Novo commit oficial assinado: {}", hash);
             info!(
                 "Merge aplicado ao diretório de trabalho ({} arquivo(s)).",
@@ -2866,7 +2985,9 @@ async fn main() -> anyhow::Result<()> {
         }
 
         Commands::Status { json } => {
-            let root = worktree::open_root(Path::new("."))?;
+            let root_path = Path::new(".");
+            let root = worktree::open_root(root_path)?;
+            let _reader_lock = recover_for_readers(&root, root_path)?;
             let id = profile::read_signer(Path::new(IDENTITY_FILE))
                 .context("Esta pasta não contém um repositório GitTorrent inicializado.")?;
             naming::validate_secret_identity(&id)?;
@@ -2948,6 +3069,7 @@ async fn main() -> anyhow::Result<()> {
                 let path = Path::new(&target);
                 let bundle = if path.is_dir() {
                     let root = worktree::open_existing_root(path)?.context("Pasta ausente")?;
+                    let _reader_lock = recover_for_readers(&root, path)?;
                     let head = provenance::local_head(&root)?.context("Sem HEAD")?;
                     let ancestry = provenance::load_graph(&root, &head)?;
                     provenance::CommitBundle { head, ancestry }
@@ -2981,7 +3103,9 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Commands::Export { out } => {
-            let root = worktree::open_root(Path::new("."))?;
+            let root_path = Path::new(".");
+            let root = worktree::open_root(root_path)?;
+            let _reader_lock = recover_for_readers(&root, root_path)?;
             let head = provenance::local_head(&root)?.context("Sem HEAD para exportar")?;
             let ancestry = provenance::load_graph(&root, &head)?;
             let bundle = provenance::CommitBundle { head, ancestry };
@@ -3007,20 +3131,25 @@ async fn main() -> anyhow::Result<()> {
             expected_md5,
             expected_sha256,
         } => {
-            let content = fs::read(&file)?;
             let explicit_md5 = expected_md5.is_some();
-            let matching_entry = if explicit_md5 {
+            let (content, matching_entry) = if explicit_md5 {
                 // Independent verification: don't read `.binary` or the fetch
                 // lock at all — neither can affect the supplied checksum.
-                None
+                (fs::read(&file)?, None)
             } else {
+                let repo_root = worktree::open_root(Path::new("."))?;
+                let _reader_lock = recover_for_readers(&repo_root, Path::new("."))?;
+                let content = fs::read(&file)?;
                 let binaries: Vec<BinaryManifestEntry> = read_manifest(BINARIES_FILE)?;
-                worktree::validate_binary_paths(&binaries)?;
                 let lock = read_fetch_lock(".p2pgit/binaries.lock")?;
+                worktree::validate_binary_paths(&binaries)?;
                 let file_path = Path::new(&file);
                 let repo_root = std::env::current_dir()?.canonicalize()?;
-                find_check_binary_entry(&binaries, file_path, &repo_root, &lock, false, &content)?
-                    .cloned()
+                let entry = find_check_binary_entry(
+                    &binaries, file_path, &repo_root, &lock, false, &content,
+                )?
+                .cloned();
+                (content, entry)
             };
             let manifest_sha256 = matching_entry
                 .as_ref()
@@ -3052,9 +3181,6 @@ async fn main() -> anyhow::Result<()> {
         } => {
             let file_path = file.replace('\\', "/").trim_start_matches("./").to_owned();
             worktree::validate_relative_path(&file_path)?;
-            let content = fs::read(&file)?;
-            let md5 = repo::compute_md5_hex(&content);
-            let sha256 = repo::compute_sha256_hex(&content);
             let file_path = Path::new(&file)
                 .to_string_lossy()
                 .replace('\\', "/")
@@ -3069,6 +3195,19 @@ async fn main() -> anyhow::Result<()> {
             if let Some(infohash) = torrent_infohash.as_ref() {
                 repo::magnet_from_infohash(infohash)?;
             }
+            // Lock + recuperação ANTES de ler/gravar `.binary`: se um
+            // checkout/PR anterior foi interrompido depois de gravar o
+            // manifesto, a transação pendente precisa ser revertida antes, ou
+            // o próximo commit/checkout restauraria o backup e descartaria
+            // esta atualização sem aviso.
+            let root_path = Path::new(".");
+            let root = worktree::open_root(root_path)?;
+            let _manifest_lock = worktree::lock_repository(&root)?;
+            transaction::recover_pending(&root, root_path)?;
+
+            let content = fs::read(&file)?;
+            let md5 = repo::compute_md5_hex(&content);
+            let sha256 = repo::compute_sha256_hex(&content);
             let entry = BinaryManifestEntry {
                 file_path: file_path.clone(),
                 md5_hash: md5.clone(),
@@ -3077,7 +3216,6 @@ async fn main() -> anyhow::Result<()> {
                 description: description.unwrap_or_else(|| "binário externo".to_string()),
             };
             entry.validate()?;
-
             let mut binaries: Vec<BinaryManifestEntry> = read_manifest(BINARIES_FILE)?;
             worktree::validate_binary_paths(&binaries)?;
             if let Some(existing) = binaries.iter_mut().find(|b| b.file_path == entry.file_path) {
@@ -3103,7 +3241,11 @@ async fn main() -> anyhow::Result<()> {
         }
 
         Commands::FetchBinaries { out_dir } => {
-            let binaries: Vec<BinaryManifestEntry> = read_manifest(BINARIES_FILE)?;
+            let repo_root = worktree::open_root(Path::new("."))?;
+            let binaries: Vec<BinaryManifestEntry> = {
+                let _reader_lock = recover_for_readers(&repo_root, Path::new("."))?;
+                read_manifest(BINARIES_FILE)?
+            };
             if binaries.is_empty() {
                 info!("Nenhum binário em {} — nada a baixar.", BINARIES_FILE);
             }
@@ -3113,7 +3255,6 @@ async fn main() -> anyhow::Result<()> {
             for bin in &binaries {
                 bin.validate()?;
             }
-            let repo_root = worktree::open_root(Path::new("."))?;
             let lock_path = Path::new(".p2pgit/binaries.lock");
             worktree::preflight_file(&repo_root, lock_path)?;
             let root = worktree::open_root(Path::new(&out_dir))?;
@@ -3294,6 +3435,14 @@ async fn main() -> anyhow::Result<()> {
                 mount_path: mount.clone(),
             };
             entry.validate()?;
+
+            // Lock + recuperação ANTES de ler/gravar `.p2pdeps` (mesmo motivo
+            // de `add-binary`).
+            let root_path = Path::new(".");
+            let root = worktree::open_root(root_path)?;
+            let _manifest_lock = worktree::lock_repository(&root)?;
+            transaction::recover_pending(&root, root_path)?;
+
             let mut deps: Vec<LinkedRepository> = read_manifest(DEPS_FILE)?;
             for dep in &deps {
                 dep.validate()?;
@@ -3348,6 +3497,42 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    #[test]
+    fn readers_share_lock_after_recovery_when_no_recovery_is_needed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = worktree::open_root(tmp.path()).unwrap();
+        drop(worktree::lock_repository(&root).unwrap());
+
+        let reader = recover_for_readers(&root, tmp.path()).unwrap();
+        let second_reader = recover_for_readers(&root, tmp.path()).unwrap();
+        assert!(!transaction::has_pending(&root).unwrap());
+        drop((reader, second_reader));
+    }
+
+    #[test]
+    fn readers_fall_back_to_shared_lock_when_exclusive_lock_is_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = worktree::open_root(tmp.path()).unwrap();
+        drop(worktree::lock_repository(&root).unwrap());
+        let existing_reader = worktree::lock_repository_read_only(&root).unwrap().unwrap();
+
+        let reader = recover_for_readers(&root, tmp.path()).unwrap();
+        assert!(!transaction::has_pending(&root).unwrap());
+        drop((reader, existing_reader));
+    }
+
+    #[test]
+    fn read_only_reader_rejects_pending_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = worktree::open_root(tmp.path()).unwrap();
+        drop(worktree::lock_repository(&root).unwrap());
+        std::fs::create_dir_all(tmp.path().join(".p2pgit/transactions/pending")).unwrap();
+        let existing_reader = worktree::lock_repository_read_only(&root).unwrap().unwrap();
+
+        assert!(recover_for_readers(&root, tmp.path()).is_err());
+        drop(existing_reader);
+    }
+
     /// Commit de teste com os arquivos informados.
     fn commit_with(id: &RepoIdentity, files: &[(&str, &str)]) -> Commit {
         let mut map = BTreeMap::new();
@@ -3355,6 +3540,102 @@ mod tests {
             map.insert((*path).to_string(), (*content).to_string());
         }
         Commit::create_signed(id, None, "m".into(), map, vec![], vec![], false).unwrap()
+    }
+
+    #[test]
+    fn checkout_safety_refuses_local_changes_and_untracked() {
+        let id = RepoIdentity::generate(None);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = worktree::open_root(tmp.path()).unwrap();
+        std::fs::create_dir(tmp.path().join(".p2pgit")).unwrap();
+
+        // HEAD atual: a.txt="hello"; alvo: a.txt="hello" + b.txt="world".
+        let current = commit_with(&id, &[("a.txt", "hello")]);
+        let target = commit_with(&id, &[("a.txt", "hello"), ("b.txt", "world")]);
+        // Árvore de trabalho limpa (a.txt + manifestos vazios + .binary/.p2pdeps).
+        std::fs::write(tmp.path().join("a.txt"), b"hello").unwrap();
+        std::fs::write(tmp.path().join(".binary"), b"[]").unwrap();
+        std::fs::write(tmp.path().join(".p2pdeps"), b"[]").unwrap();
+        checkout_safety(&root, Some(&current), &target).unwrap();
+
+        // Alteração local em arquivo rastreado que seria sobrescrito.
+        std::fs::write(tmp.path().join("a.txt"), b"local edit").unwrap();
+        assert!(checkout_safety(&root, Some(&current), &target).is_err());
+        std::fs::write(tmp.path().join("a.txt"), b"hello").unwrap();
+
+        // Arquivo não rastreado no caminho que o checkout criaria.
+        std::fs::write(tmp.path().join("b.txt"), b"untracked").unwrap();
+        let err = checkout_safety(&root, Some(&current), &target).unwrap_err();
+        assert!(err.to_string().contains("não rastreados"), "{err}");
+        assert_eq!(
+            std::fs::read(tmp.path().join("b.txt")).unwrap(),
+            b"untracked"
+        );
+    }
+
+    #[test]
+    fn checkout_safety_accepts_missing_manifests_when_head_has_no_entries() {
+        // `read_manifest` trata manifesto ausente como lista vazia, então um
+        // repositório sem binários/dependências commita sem `.binary`.
+        let id = RepoIdentity::generate(None);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = worktree::open_root(tmp.path()).unwrap();
+        std::fs::create_dir(tmp.path().join(".p2pgit")).unwrap();
+
+        let current = commit_with(&id, &[("a.txt", "hello")]);
+        let target = commit_with(&id, &[("a.txt", "hello"), ("b.txt", "world")]);
+        std::fs::write(tmp.path().join("a.txt"), b"hello").unwrap();
+        // Nenhum manifesto no disco.
+        checkout_safety(&root, Some(&current), &target).unwrap();
+
+        // Com entradas no HEAD, a ausência passa a ser conflito.
+        let mut with_binaries = commit_with(&id, &[("a.txt", "hello")]);
+        with_binaries.external_binaries = vec![binary_entry("assets/app.exe")];
+        let manifest = serde_json::to_string_pretty(&with_binaries.external_binaries).unwrap();
+        std::fs::write(tmp.path().join(".binary"), manifest).unwrap();
+        checkout_safety(&root, Some(&with_binaries), &target).unwrap();
+        std::fs::remove_file(tmp.path().join(".binary")).unwrap();
+        assert!(checkout_safety(&root, Some(&with_binaries), &target).is_err());
+    }
+
+    #[test]
+    fn checkout_safety_refuses_removing_locally_modified_file() {
+        let id = RepoIdentity::generate(None);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = worktree::open_root(tmp.path()).unwrap();
+        std::fs::create_dir(tmp.path().join(".p2pgit")).unwrap();
+
+        // HEAD atual tem a.txt + old.txt; alvo só a.txt. old.txt seria removido.
+        let current = commit_with(&id, &[("a.txt", "hello"), ("old.txt", "old")]);
+        let target = commit_with(&id, &[("a.txt", "hello")]);
+        std::fs::write(tmp.path().join("a.txt"), b"hello").unwrap();
+        std::fs::write(tmp.path().join("old.txt"), b"old").unwrap();
+        std::fs::write(tmp.path().join(".binary"), b"[]").unwrap();
+        std::fs::write(tmp.path().join(".p2pdeps"), b"[]").unwrap();
+        checkout_safety(&root, Some(&current), &target).unwrap();
+
+        // Modificar old.txt localmente bloqueia remoção.
+        std::fs::write(tmp.path().join("old.txt"), b"local").unwrap();
+        assert!(checkout_safety(&root, Some(&current), &target).is_err());
+        // E nada foi removido pela verificação.
+        assert!(tmp.path().join("old.txt").exists());
+    }
+
+    #[test]
+    fn checkout_safety_bounds_reads_of_oversized_working_files() {
+        let id = RepoIdentity::generate(None);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = worktree::open_root(tmp.path()).unwrap();
+        std::fs::create_dir(tmp.path().join(".p2pgit")).unwrap();
+        let current = commit_with(&id, &[("large.txt", "expected")]);
+        let target = commit_with(&id, &[("large.txt", "new")]);
+        std::fs::write(
+            tmp.path().join("large.txt"),
+            vec![b'x'; provenance::MAX_OBJECT_BYTES + 1024],
+        )
+        .unwrap();
+
+        assert!(checkout_safety(&root, Some(&current), &target).is_err());
     }
 
     fn binary_entry(file_path: &str) -> BinaryManifestEntry {

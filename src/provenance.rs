@@ -548,11 +548,11 @@ pub mod tests {
         )
         .unwrap();
         let hash = legacy.compute_hash();
-        crate::save_commit(&root, &legacy).unwrap();
+        crate::save_commit(&root, temporary.path(), &legacy).unwrap();
         let origin = ensure_origin(&root, &owner, Some(&legacy)).unwrap();
         let next = signed(&owner, Some(hash.clone()), origin);
         validate_graph(&next, std::slice::from_ref(&legacy)).unwrap();
-        crate::save_commit(&root, &next).unwrap();
+        crate::save_commit(&root, temporary.path(), &next).unwrap();
         let replacement = RepoIdentity::generate(None);
         transition_identity(&root, &replacement).unwrap();
         let transferred = load_origin(&root).unwrap().unwrap();

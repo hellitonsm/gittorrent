@@ -44,6 +44,7 @@ pub async fn fork_base(source: &str, out: &Path) -> anyhow::Result<ForkBase> {
     let mut upstream = None;
     let head: Commit = if path.is_dir() {
         let root = worktree::open_existing_root(path)?.context("Origem ausente")?;
+        let _reader_lock = crate::recover_for_readers(&root, path)?;
         let commit = crate::provenance::local_head(&root)?
             .context("A origem precisa ter pelo menos um commit")?;
         if let Some(file) = worktree::read_existing_file(&root, Path::new(IDENTITY_FILE))? {
@@ -138,7 +139,7 @@ pub fn create_repository(out: &Path, base: Option<ForkBase>) -> anyhow::Result<(
         }
         crate::write_commit_record(&root, &base.head, &base.head.compute_hash())?;
         if let Some(initial) = initial.as_ref() {
-            save_commit(&root, initial)?;
+            save_commit(&root, out, initial)?;
         }
         worktree::write_file(
             &root,

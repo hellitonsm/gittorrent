@@ -8,12 +8,15 @@ concretas; **parcial/pendente** continua sem conclusão ou testes suficientes.
 - `pr_id` é SHA-256 completo, 64 hex minúsculo. Endereços `.p2pgit` são
   canonicalizados; sufixo case-insensitive; chaves DHT usam forma minúscula.
 - `.binary`, `.p2pdeps`, objetos assinados, `HEAD`, `origin.json` são restaurados
-  quando disponíveis. `apply_files_transactionally` usa `worktree::StagedFile`,
-  `cap-std`, no-follow, staging, atomic rename e rollback best-effort;
-  `apply_manifest_transactionally` e `save_commit` têm rollback. **Não há
-  transação atômica global entre arquivos, manifests, objetos e `HEAD`.**
+  quando disponíveis. **`transaction::apply_transaction`** unifica arquivos de
+  trabalho + manifests + objetos assinados + `HEAD` numa transação atômica:
+  preflight, backup original, journal durável `.p2pgit/transactions/<id>/`,
+  staging + rename atômico, `HEAD` última op, rollback total + recovery após
+  crash (`transaction::recover_pending`), `committed` ponto de não-retorno.
+  `save_commit`, `checkout`, `apply_pr` usam. **Rollback best-effort no nível de
+  syscall; journal durável permite reexecutar recovery.**
 - `worktree::validate_relative_path` delega `safe_path::validate_relative_path`;
-  `safe_output_join`, no-follow, `subdirectory` endurecida, `worktree::write_file`.
+  no-follow, `subdirectory` endurecida, `worktree::write_file`.
 - `read_private_json` no-follow, limite 8 MiB, mesmo handle no Unix; `read_manifest`
   distingue ausente (lista vazia) de presente-porém-vazio/corrompido (erro);
   e `read_bundle` no-follow e limitados; `read_head` valida hash; `read_signer`
@@ -38,7 +41,7 @@ concretas; **parcial/pendente** continua sem conclusão ou testes suficientes.
   `#[allow(clippy::too_many_arguments)]` removido. **`main.rs`, `naming.rs`,
   `p2p.rs` não foram split; há `unwrap`/`expect`.**
 - Clippy `--fix`; `cargo fmt`; `go fmt`. **0 warnings; `-D warnings` passa.**
-- `Cargo.toml` `rust-version="1.85"`; `git_torrent` + `p2pgit` `[[bin]]`;
+- `Cargo.toml` `rust-version="1.89"`; `git_torrent` + `p2pgit` `[[bin]]`;
   CI stable+MSRV, `--all-features`, `--all-targets`, `network`, Go, gofmt,
   `go test`, `go vet`, Clippy, `cargo audit`. **`-D warnings` aplicado.**
 - Docs `PROTOCOLO`, `AUDITORIA-PROVENIENCIA`, `GUIA-IMPLEMENTACAO`, `README`
@@ -52,7 +55,7 @@ concretas; **parcial/pendente** continua sem conclusão ou testes suficientes.
 - `cargo fmt --all --check`: OK.
 - `gofmt`, `go test ./...`, `go vet ./...` em `gui-go`: OK; **4 testes Go**.
 - `cargo audit`: não executado localmente; `cargo-audit` ausente.
-- `cargo test` sem features, `cargo test --features network`, MSRV 1.85 e audit
+- `cargo test` sem features, `cargo test --features network`, MSRV 1.89 e audit
   dependem de CI/ferramentas instaladas.
 
 ---
@@ -76,9 +79,13 @@ listado até retry. Teste real `publish_pr + list_prs`, conflito e retry pendent
 `provenance::local_head`, `apply_manifest_transactionally`, `worktree::stage_file`,
 rollback, `Commands::Checkout`, `provenance::load_graph`, `client_download_guard`,
 `worktree::validate_commit_paths`, `HEAD` por último. `read_head` rejeita inválido.
-**Pendente:** não transação global; `apply_files`, `apply_manifest`, `write_head`,
-objetos não são atômicos juntos; rollback best-effort; proteção completa contra
-untracked/local changes pendente. **Parcial.**
+**Implementado:** `transaction::apply_transaction`, `transaction::recover_pending`,
+journal durável, rollback total, `HEAD` última op, objeto antes de `HEAD`,
+`committed` ponto de não-retorno. Se a marcação falhar, primeiro regrava estado
+não-confirmado durável e só então reverte; se essa regrava falhar, não inicia
+rollback. **Rollback best-effort no syscall.**
+**Pendente:** diretórios vazios deixados após rollback; recovery depende de
+`.p2pgit/transactions` íntegro; sem atomicidade entre repositório local e rede.
 
 ### 3. Clone local `.json`
 
@@ -91,10 +98,11 @@ dependências requerem `network`/DHT; `origin.json` só quando há origem. **Par
 
 ### 4. Caminhos, symlink, hardlink, TOCTOU
 
-**Implementado:** `safe_path`, `worktree`, `safe_output_join`, `subdirectory`,
+**Implementado:** `safe_path`, `worktree`, `subdirectory`,
 no-follow `OpenOptionsFollowExt`, `read_existing_file`, `read_private_json`,
 `read_manifest`, `read_bundle`, `atomic_write`, `worktree::StagedFile`, `cap-std`,
-rename atômico, `sync_all`, `canonical_address`, `provenance::address_key`.
+rename atômico, `sync_all`, `canonical_address`, `provenance::address_key`,
+`transaction::apply_transaction`.
 **Pendente:** sem eliminação completa de TOCTOU; `atomic_write` não cap-std;
 Windows ACL por caminho; `ensure_no_symlink` check+act. `worktree::read_existing_file`
 no Unix rejeita hardlinks no handle aberto. **Parcial.**
@@ -169,20 +177,33 @@ compacto reconstruído na leitura; formato antigo continua aceito).
 
 ### 9. Transação
 
-**Implementado:** `StagedFile`, `stage_file`, staged `apply_files`, `apply_manifest`,
-`apply_files_transactionally`, `apply_manifest_transactionally`, `write_head`,
-`save_commit`, `restore_optional_file`, `remove_file`, `write_file`, `atomic_write`,
-`sync_all`, `preflight`, rollback. **Pendente:** não transação global; sem staging
-root completo; sem backups crash-safe; rollback best-effort; diretórios vazios;
-`HEAD`/objetos/manifests não atômicos juntos. **Parcial.**
+**Implementado:** `transaction::apply_transaction`, `transaction::recover_pending`,
+`transaction::Op`, `StagedFile`, `stage_file`, `save_commit`, `remove_file`,
+`write_file`, `atomic_write`, `sync_all`, `preflight`, journal durável
+`.p2pgit/transactions/<id>/journal.json`, backups originais, `prepared` ->
+`applying` -> `committed`, rollback total, `HEAD` última op, objetos antes de
+`HEAD`; rearm antes do rollback, `checkout`, `apply_pr`. **Qual estado prevalece após falha:** ver doc do
+módulo `transaction.rs`. **Pendente:** diretórios vazios
+deixados por rollback; atomicidade rede+disco; `fsync` de diretório em
+Windows/sistemas sem `sync_all` em handle de diretório.
 
 ### 10. `checkout`, `HEAD`, untracked
 
 **Implementado:** `provenance::local_head`, `read_head`, `provenance::load_graph`,
-`client_download_guard`, `worktree`, `apply_files`, `apply_manifest`, `read_manifest`,
-`write_head`, `read_existing_file`, `read_head`, `write_head`.
-**Pendente:** não rejeita untracked/local changes completo; rollback incompleto;
-`write_head` não combinado. **Parcial.**
+`client_download_guard`, `worktree`, `read_manifest`, `read_existing_file`.
+**P0 #1 `checkout`:** `checkout_safety` antes de qualquer mutação; compara árvore
+de trabalho com `HEAD` atual; recusa conflitos com alterações locais (modificação,
+exclusão local) ou arquivos não rastreados no caminho a sobrescrever/remover;
+symlink/hardlink/não-regular recusados; `.p2pgit` nunca tocado; `.binary`/`.p2pdeps`
+comparados semanticamente. **Manifesto ausente equivale a lista vazia** (`read_manifest`), então ausência
+só é conflito quando o HEAD tem entradas; `validate_output_relative_path`
+mantém `.p2pgitignore` protegido. **Manifesto ausente equivale a lista vazia** (`read_manifest`), então ausência
+só é conflito quando o HEAD tem entradas; `validate_output_relative_path`
+mantém `.p2pgitignore` protegido. **Nada é modificado se houver conflito.**
+**P0 #2:** arquivos + `.binary` + `.p2pdeps` + `HEAD` numa `transaction::apply_transaction`;
+`HEAD` última op; rollback total + `recover_pending`. **Não há `--force`/`--overwrite`
+ainda** (pode ser considerado depois). **Pendente:** diretórios vazios; conflitos
+de arquivo/diretório são recusados, não mesclados.
 
 ### 11. GUI Go histórico
 
@@ -228,10 +249,10 @@ pública do registry (o restante foi removido).
 
 ### 15. CI, MSRV, segurança, docs
 
-**Implementado:** `rust-version=1.85`; `git_torrent` + `p2pgit`; `cargo test
+**Implementado:** `rust-version=1.89`; `git_torrent` + `p2pgit`; `cargo test
 --all-targets`, `--all-features`, `network`; Clippy; Go; gofmt; `go test`;
 `go vet`; `cargo audit`; `cargo fmt`; `cargo check`; MSRV CI; docs.
-**Pendente:** audit local; MSRV 1.85 local não verificado;
+**Pendente:** audit local; MSRV 1.89 local não verificado;
 docs incompletos. **Parcial.**
 
 ### 16. Testes
@@ -248,7 +269,8 @@ recovery no-clobber, `read_manifest` limite, `apply_files` rollback. **Parcial.*
 
 ## Conclusão
 
-Implementação substancial, mas **não conclui todos os itens**. Pendentes:
-transação atômica global, atomicidade DHT, eliminação total TOCTOU/symlink/
-hardlink, segredos type-level, `RepoIdentity: Serialize`, split módulos,
-MSRV verificado, `cargo audit`, testes focados. **Sem `push`.**
+Implementação substancial, mas **não conclui todos os itens**. P0 #1 `checkout`
+protege trabalho local e P0 #2 `transaction::apply_transaction` + recovery unifica
+arquivos/manifests/objetos/`HEAD` (local). Pendentes: atomicidade DHT, eliminação
+total TOCTOU/symlink/hardlink, segredos type-level, `RepoIdentity: Serialize`,
+split módulos, MSRV verificado, `cargo audit`, testes focados. **Sem `push`.**

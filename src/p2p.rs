@@ -1070,25 +1070,34 @@ pub async fn publish_alias(
     Ok(())
 }
 
-/// Semeia o repositório local na DHT: HEAD, histórico completo e aliases.
-/// Retorna o número de registros gravados.
+/// Semeia um snapshot consistente do repositório na DHT.
+/// Retorna o número de registros gravados e o hash do HEAD publicado.
 async fn seed_local_repo_with_identity(
     node: &mut P2pNode,
     id: &RepoIdentity,
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<(usize, String)> {
     let root = crate::worktree::open_root(std::path::Path::new("."))?;
-    let head =
-        crate::provenance::local_head(&root)?.ok_or_else(|| anyhow!("Sem HEAD para publicar"))?;
-    anyhow::ensure!(
-        head.author_pubkey == id.public_key_hex,
-        "HEAD de outra identidade; faça um commit próprio antes de publicar"
-    );
-    let ancestry = crate::provenance::load_graph(&root, &head)?;
-    let record = crate::trust::publication(
-        std::path::Path::new(".p2pgit/published-head.json"),
-        id,
-        &head,
-    )?;
+    let (head, ancestry, record, aliases) = {
+        let _reader_lock = crate::recover_for_readers(&root, std::path::Path::new("."))?;
+        let head = crate::provenance::local_head(&root)?
+            .ok_or_else(|| anyhow!("Sem HEAD para publicar"))?;
+        anyhow::ensure!(
+            head.author_pubkey == id.public_key_hex,
+            "HEAD de outra identidade; faça um commit próprio antes de publicar"
+        );
+        let ancestry = crate::provenance::load_graph(&root, &head)?;
+        let record = crate::trust::publication(
+            std::path::Path::new(".p2pgit/published-head.json"),
+            id,
+            &head,
+        )?;
+        let aliases = AliasRegistry::load(std::path::Path::new(".p2pgit/aliases.json"))
+            .ok()
+            .map(|registry| registry.records.into_values().collect::<Vec<_>>())
+            .unwrap_or_default();
+        (head, ancestry, record, aliases)
+    };
+    let head_hash = head.compute_hash();
     let mut seeded = 0;
     // Publish authenticated objects first and mutable authority last.
     for commit in std::iter::once(&head).chain(&ancestry) {
@@ -1115,21 +1124,25 @@ async fn seed_local_repo_with_identity(
     seeded += 1;
 
     // Aliases deste repositório, como registros mutáveis assinados.
-    if let Ok(registry) = AliasRegistry::load(std::path::Path::new(".p2pgit/aliases.json")) {
-        for record in registry.records.values() {
-            if !record.pubkey_hex.eq_ignore_ascii_case(&id.public_key_hex) {
-                continue;
-            }
-            let seq = next_seq()?;
-            let envelope = AliasEnvelope::create(id, seq, &record.alias, &record.namespace)?;
-            let key = alias_record_key(&record.namespace, &record.alias);
-            node.put_record(&key, serde_json::to_vec(&envelope)?)
-                .await?;
-            seeded += 1;
+    for record in aliases {
+        if !record.pubkey_hex.eq_ignore_ascii_case(&id.public_key_hex) {
+            continue;
         }
+        let seq = next_seq()?;
+        let envelope = AliasEnvelope::create(id, seq, &record.alias, &record.namespace)?;
+        let key = alias_record_key(&record.namespace, &record.alias);
+        node.put_record(&key, serde_json::to_vec(&envelope)?)
+            .await?;
+        seeded += 1;
     }
 
-    Ok(seeded)
+    Ok((seeded, head_hash))
+}
+
+fn local_head_hash_for_publication() -> anyhow::Result<Option<String>> {
+    let root = crate::worktree::open_root(std::path::Path::new("."))?;
+    let _reader_lock = crate::recover_for_readers(&root, std::path::Path::new("."))?;
+    Ok(crate::provenance::local_head(&root)?.map(|head| head.compute_hash()))
 }
 
 fn load_local_identity(path: &std::path::Path) -> anyhow::Result<Option<RepoIdentity>> {
@@ -1193,9 +1206,9 @@ where
     let mut published_head = None;
     if let Some(identity) = &local_identity {
         match seed_local_repo_with_identity(&mut node, identity).await {
-            Ok(n) if n > 0 => {
+            Ok((n, head_hash)) if n > 0 => {
                 println!("{n} registro(s) semeado(s) na DHT.");
-                published_head = std::fs::read_to_string(".p2pgit/HEAD").ok();
+                published_head = Some(head_hash);
             }
             Ok(_) => println!("Nada para semear (repo não inicializado ou sem commits/aliases)."),
             Err(e) => eprintln!("[seed] {e}"),
@@ -1206,16 +1219,19 @@ where
 
     // Anuncia o HEAD local (falha silenciosamente sem peers conectados).
     if let Some(id) = &local_identity {
-        let root = crate::worktree::open_root(std::path::Path::new("."))?;
-        if let Ok(Some(head)) = crate::provenance::local_head(&root) {
-            let ann = HeadAnnouncement::new(id, &head.compute_hash())?;
-            match node
-                .gossip_publish(ANNOUNCE_TOPIC, serde_json::to_vec(&ann)?)
-                .await
-            {
-                Ok(()) => println!("Anúncio de HEAD publicado: {}", &ann.head_hash[..12]),
-                Err(e) => eprintln!("[announce] {e}"),
+        match local_head_hash_for_publication() {
+            Ok(Some(head_hash)) => {
+                let ann = HeadAnnouncement::new(id, &head_hash)?;
+                match node
+                    .gossip_publish(ANNOUNCE_TOPIC, serde_json::to_vec(&ann)?)
+                    .await
+                {
+                    Ok(()) => println!("Anúncio de HEAD publicado: {}", &ann.head_hash[..12]),
+                    Err(e) => eprintln!("[announce] {e}"),
+                }
             }
+            Ok(None) => {}
+            Err(error) => eprintln!("[announce] não foi possível ler o HEAD: {error:#}"),
         }
     }
 
@@ -1228,15 +1244,18 @@ where
             () = &mut shutdown => break,
             _ = refresh.tick() => {
                 if let Some(identity) = &local_identity {
-                    let head = std::fs::read_to_string(".p2pgit/HEAD").ok();
-                    if head.is_some() && head != published_head {
-                        match seed_local_repo_with_identity(&mut node, identity).await {
-                            Ok(_) => {
-                                published_head = head;
-                                println!("[DHT] novo HEAD publicado");
+                    match local_head_hash_for_publication() {
+                        Ok(Some(head_hash)) if Some(head_hash.as_str()) != published_head.as_deref() => {
+                            match seed_local_repo_with_identity(&mut node, identity).await {
+                                Ok((_, seeded_head)) => {
+                                    published_head = Some(seeded_head);
+                                    println!("[DHT] novo HEAD publicado");
+                                }
+                                Err(error) => eprintln!("[DHT] publicação pendente: {error:#}"),
                             }
-                            Err(error) => eprintln!("[DHT] publicação pendente: {error:#}"),
                         }
+                        Ok(_) => {}
+                        Err(error) => eprintln!("[DHT] não foi possível ler o HEAD: {error:#}"),
                     }
                 }
                 continue;

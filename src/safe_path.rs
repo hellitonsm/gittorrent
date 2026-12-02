@@ -1,4 +1,4 @@
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 /// Nomes reservados no Windows; não podem ser usados como arquivo ou diretório.
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
@@ -10,8 +10,6 @@ const WINDOWS_RESERVED_NAMES: &[&str] = &[
 /// Caminhos que nunca podem ser criados/sobrescritos a partir de dados assinados
 /// por terceiros. A proteção é case-insensitive para funcionar em Windows.
 const PROTECTED_COMPONENTS: &[&str] = &[".p2pgit", ".git", ".binary", ".p2pdeps"];
-/// Componentes protegidos quando o caminho é usado como destino de escrita.
-const PROTECTED_OUTPUT_COMPONENTS: &[&str] = &[".p2pgitignore"];
 
 /// Valida um caminho relativo seguro.
 ///
@@ -98,46 +96,14 @@ fn validate_component(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Faz `root.join(relative)` somente após validação sintática e rejeição de
-/// symlinks em componentes já existentes. Garante que o resultado permanece
-/// dentro da raiz canonicalizada quando ela já existe.
-pub fn safe_join(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
+/// Componentes que nunca podem ser destino de escrita recuperável: escrever
+/// `.p2pgitignore` a partir de um commit remoto permitiria ao autor mudar
+/// quais arquivos locais as varreduras ignoram.
+const PROTECTED_OUTPUT_COMPONENTS: &[&str] = &[".p2pgitignore"];
+
+/// Como `validate_relative_path`, mas rejeita destinos de escrita reservados.
+pub fn validate_output_relative_path(relative: &str) -> anyhow::Result<()> {
     validate_relative_path(relative)?;
-
-    ensure_no_symlink(root)?;
-    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-
-    // `relative` já não contém `\`, `:`, `..`, absoluto, etc.
-    let mut current = canonical_root.clone();
-    for component in Path::new(relative).components() {
-        let Component::Normal(name) = component else {
-            continue;
-        };
-        current.push(name);
-        if current
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink())
-        {
-            anyhow::bail!("symlink não é permitido: {}", current.display());
-        }
-        if let Ok(canonical_current) = current.canonicalize() {
-            if !canonical_current.starts_with(&canonical_root) {
-                anyhow::bail!("caminho escapa da raiz: {}", current.display());
-            }
-        }
-    }
-
-    let dest = current;
-    if !dest.starts_with(&canonical_root) {
-        anyhow::bail!("caminho escapa da raiz: {relative:?}");
-    }
-    Ok(dest)
-}
-
-/// `safe_join` para destinos de escrita. Além da proteção de `safe_join`,
-/// não permite sobrescrever `.p2pgitignore`.
-pub fn safe_output_join(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
-    let dest = safe_join(root, relative)?;
     for component in Path::new(relative).components() {
         if let Component::Normal(name) = component {
             if PROTECTED_OUTPUT_COMPONENTS
@@ -145,14 +111,13 @@ pub fn safe_output_join(root: &Path, relative: &str) -> anyhow::Result<PathBuf> 
                 .any(|p| name.to_string_lossy().eq_ignore_ascii_case(p))
             {
                 anyhow::bail!(
-                    "componente protegido não pode ser sobrescrito: {}",
+                    "destino reservado não pode ser sobrescrito: {}",
                     name.to_string_lossy()
                 );
             }
         }
     }
-    ensure_no_symlink(&dest)?;
-    Ok(dest)
+    Ok(())
 }
 
 /// Rejeita symlink no próprio caminho. `NotFound` é aceito.
@@ -170,7 +135,6 @@ pub fn ensure_no_symlink(path: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     #[test]
     fn rejects_traversal_absolute_and_windows_paths() {
@@ -219,27 +183,5 @@ mod tests {
                 "deveria aceitar {good:?}"
             );
         }
-    }
-
-    #[test]
-    fn safe_join_rejects_existing_symlink() {
-        let root =
-            std::env::temp_dir().join(format!("p2pgit-safe-path-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir(&root).unwrap();
-        fs::create_dir(root.join("real")).unwrap();
-        fs::write(root.join("real/file.txt"), b"x").unwrap();
-
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
-            assert!(safe_join(&root, "link/file.txt").is_err());
-        }
-        // Sem symlink, `safe_join` normaliza dentro da raiz.
-        assert!(safe_join(&root, "real/file.txt")
-            .unwrap()
-            .starts_with(root.canonicalize().unwrap()));
-
-        let _ = fs::remove_dir_all(&root);
     }
 }

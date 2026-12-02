@@ -231,6 +231,30 @@ impl Drop for StagedFile {
 }
 
 pub fn stage_file(root: &Dir, path: &Path, mut source: impl Read) -> anyhow::Result<StagedFile> {
+    stage_with_mode(root, path, &mut source, None)
+}
+
+pub fn write_file(root: &Dir, path: &Path, source: impl Read) -> anyhow::Result<()> {
+    stage_file(root, path, source)?.publish()
+}
+
+/// Como `write_file`, mas aplica `mode` quando o destino ainda não existe
+/// (usado pelo rollback da transação para restaurar permissões originais).
+pub fn write_file_with_mode(
+    root: &Dir,
+    path: &Path,
+    mut source: impl Read,
+    mode: Option<u32>,
+) -> anyhow::Result<()> {
+    stage_with_mode(root, path, &mut source, mode)?.publish()
+}
+
+fn stage_with_mode(
+    root: &Dir,
+    path: &Path,
+    source: &mut impl Read,
+    mode: Option<u32>,
+) -> anyhow::Result<StagedFile> {
     let (parent, name) = file_location(path)?;
     let dir = subdirectory(root, parent, true)?.context("diretório de destino ausente")?;
     let previous = existing_file(&dir, name)?;
@@ -244,9 +268,21 @@ pub fn stage_file(root: &Dir, path: &Path, mut source: impl Read) -> anyhow::Res
     }
     let mut temp = dir.open_with(&temp_name, &options)?;
     let result = (|| -> anyhow::Result<()> {
-        io::copy(&mut source, &mut temp)?;
+        io::copy(source, &mut temp)?;
         if let Some(previous) = previous {
             temp.set_permissions(previous.permissions())?;
+        } else if let Some(mode) = mode {
+            #[cfg(unix)]
+            {
+                use cap_std::fs::PermissionsExt;
+                let mut permissions = temp.metadata()?.permissions();
+                permissions.set_mode(mode);
+                temp.set_permissions(permissions)?;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = mode;
+            }
         }
         temp.sync_all()?;
         drop(temp);
@@ -263,8 +299,75 @@ pub fn stage_file(root: &Dir, path: &Path, mut source: impl Read) -> anyhow::Res
     })
 }
 
-pub fn write_file(root: &Dir, path: &Path, source: impl Read) -> anyhow::Result<()> {
-    stage_file(root, path, source)?.publish()
+/// Sincroniza um diretório da árvore onde o sistema suporta `fsync` de
+/// diretórios. Sem isso, crash/power-loss pode perder entradas criadas por
+/// `rename`; o Windows não oferece uma forma confiável de fazer esse flush.
+///
+/// Usa o caminho ambiente porque `cap-std` abre diretórios com `O_PATH` no
+/// Linux, onde `fsync` falha com `EBADF`. Componentes com symlink são
+/// rejeitados; ausência é aceita.
+pub fn sync_directory_ambient(root_path: &Path, relative: &str) -> anyhow::Result<()> {
+    let mut current = root_path.to_path_buf();
+    if !(relative.is_empty() || relative == ".") {
+        for component in Path::new(relative).components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(name) => {
+                    current.push(name);
+                    match current.symlink_metadata() {
+                        Ok(metadata) if metadata.file_type().is_symlink() => {
+                            anyhow::bail!("symlink não é permitido: {}", current.display());
+                        }
+                        Ok(_) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                _ => anyhow::bail!("caminho inválido para sincronizar: {relative}"),
+            }
+        }
+    }
+    sync_directory_handle(&current)?;
+    Ok(())
+}
+
+/// Abre um diretório e faz `fsync` do handle para persistir entradas criadas
+/// por `rename`. No Windows, a API de arquivos não oferece uma forma confiável
+/// de descarregar handles de diretório, então essa etapa é omitida.
+fn sync_directory_handle(path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let file = fs::File::open(path)?;
+        file.sync_all()?;
+    }
+    #[cfg(windows)]
+    {
+        let _ = path;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Sincroniza a raiz e todos os diretórios ascendentes até o destino.
+pub fn sync_directory_chain_ambient(root_path: &Path, relative: &str) -> anyhow::Result<()> {
+    let mut prefixes: Vec<&str> = Vec::new();
+    let mut current = relative;
+    while let Some((parent, _)) = current.rsplit_once('/') {
+        if parent.is_empty() {
+            break;
+        }
+        prefixes.push(parent);
+        current = parent;
+    }
+    prefixes.push(relative);
+    sync_directory_ambient(root_path, "")?;
+    for prefix in prefixes.iter().rev() {
+        sync_directory_ambient(root_path, prefix)?;
+    }
+    Ok(())
 }
 
 pub fn lock_repository(root: &Dir) -> anyhow::Result<std::fs::File> {
@@ -285,6 +388,32 @@ pub fn lock_repository(root: &Dir) -> anyhow::Result<std::fs::File> {
     Ok(file)
 }
 
+pub fn lock_repository_read_only(root: &Dir) -> anyhow::Result<Option<std::fs::File>> {
+    let Some(dir) = subdirectory(root, Path::new(".p2pgit"), false)? else {
+        return Ok(None);
+    };
+    if existing_file(&dir, std::ffi::OsStr::new("operation.lock"))?.is_none() {
+        return Ok(None);
+    }
+    let file = dir
+        .open_with(
+            "operation.lock",
+            OpenOptions::new().read(true).follow(FollowSymlinks::No),
+        )?
+        .into_std();
+    fs2::FileExt::lock_shared(&file).context("Outra operação está alterando este repositório")?;
+    Ok(Some(file))
+}
+
+pub fn downgrade_repository_lock(file: &std::fs::File) -> anyhow::Result<()> {
+    fs2::FileExt::try_lock_shared(file).context("Outra operação está alterando este repositório")
+}
+
+/// `true` se o caminho existe na árvore (sem seguir symlinks).
+pub fn path_exists(root: &Dir, path: &Path) -> bool {
+    root.symlink_metadata(path).is_ok()
+}
+
 pub fn remove_file(root: &Dir, path: &Path) -> anyhow::Result<()> {
     let (parent, name) = file_location(path)?;
     let dir =
@@ -299,12 +428,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sync_directory_chain_ambient_syncs_created_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(".p2pgit")).unwrap();
+        let root = open_root(tmp.path()).unwrap();
+        write_file(
+            &root,
+            Path::new(".p2pgit/transactions/tx1/backups/0.bak"),
+            &b"x"[..],
+        )
+        .unwrap();
+        sync_directory_chain_ambient(tmp.path(), ".p2pgit/transactions/tx1/backups").unwrap();
+        sync_directory_chain_ambient(tmp.path(), ".").unwrap();
+        assert!(tmp
+            .path()
+            .join(".p2pgit/transactions/tx1/backups/0.bak")
+            .exists());
+    }
+
+    #[test]
+    fn sync_directory_chain_ambient_tolerates_missing_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        sync_directory_chain_ambient(tmp.path(), "missing/dir").unwrap();
+    }
+
+    #[test]
     fn repository_operations_are_exclusive_until_the_guard_is_dropped() {
         let temporary = tempfile::tempdir().unwrap();
         let root = open_root(temporary.path()).unwrap();
         let guard = lock_repository(&root).unwrap();
         assert!(lock_repository(&root).is_err());
         drop(guard);
+        assert!(lock_repository(&root).is_ok());
+    }
+
+    #[test]
+    fn read_only_lock_reports_missing_lock_file() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = open_root(temporary.path()).unwrap();
+        std::fs::create_dir(temporary.path().join(".p2pgit")).unwrap();
+
+        assert!(lock_repository_read_only(&root).unwrap().is_none());
+    }
+
+    #[test]
+    fn read_only_repository_locks_share_access_but_exclude_writers() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = open_root(temporary.path()).unwrap();
+        drop(lock_repository(&root).unwrap());
+
+        let reader = lock_repository_read_only(&root).unwrap().unwrap();
+        let second_reader = lock_repository_read_only(&root).unwrap().unwrap();
+        assert!(lock_repository(&root).is_err());
+        drop((reader, second_reader));
         assert!(lock_repository(&root).is_ok());
     }
 
