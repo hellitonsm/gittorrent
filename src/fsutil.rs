@@ -139,11 +139,13 @@ pub fn write_noclobber(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let result = (|| -> anyhow::Result<()> {
         // Restrict the newly-created inode BEFORE writing any secret material.
         restrict_permissions_open_file(path, &file)?;
+        #[cfg(unix)]
         ensure_not_hardlink(&file)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         // A concurrent hardlink must not bypass the permission restriction.
         restrict_permissions_open_file(path, &file)?;
+        #[cfg(unix)]
         ensure_not_hardlink(&file)?;
         Ok(())
     })();
