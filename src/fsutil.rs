@@ -265,11 +265,13 @@ pub fn read_private_json<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> 
 /// Restrict permissions on an already-open, no-follow file.
 pub fn restrict_owner_readwrite_open_file(path: &Path, file: &File) -> anyhow::Result<()> {
     // Existing hardlinks are rejected BEFORE any permission changes.
+    #[cfg(unix)]
     ensure_not_hardlink(file)?;
     restrict_permissions_open_file(path, file)
 }
 
 /// Apply owner-only permissions to an open file without changing link count semantics.
+#[cfg_attr(windows, allow(unused_variables))]
 pub fn restrict_permissions_open_file(path: &Path, file: &File) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
@@ -290,17 +292,13 @@ pub fn restrict_permissions_open_file(path: &Path, file: &File) -> anyhow::Resul
     Ok(())
 }
 
+#[cfg(unix)]
 fn ensure_not_hardlink(file: &File) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        anyhow::ensure!(
-            file.metadata()?.nlink() == 1,
-            "arquivo restrito não pode ser hardlink: rejeitando múltiplos links"
-        );
-    }
-    #[cfg(not(unix))]
-    let _ = file;
+    use std::os::unix::fs::MetadataExt;
+    anyhow::ensure!(
+        file.metadata()?.nlink() == 1,
+        "arquivo restrito não pode ser hardlink: rejeitando múltiplos links"
+    );
     Ok(())
 }
 

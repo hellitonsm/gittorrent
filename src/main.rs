@@ -1451,10 +1451,7 @@ fn apply_files_transactionally(
         for (staged, (path, _content)) in staged.into_iter().zip(files.iter()) {
             let dest = PathBuf::from(path);
             let previous = read_existing_bytes(&dir, &dest)?;
-            applied.push(Change::Written {
-                dest: dest.clone(),
-                previous,
-            });
+            applied.push(Change::Written { dest, previous });
             staged.publish()?;
         }
 
@@ -3891,7 +3888,7 @@ mod tests {
         let base = commit_with(&id, &[("a", "1"), ("b", "1")]);
         let head = commit_with(&id, &[("a", "1"), ("b", "2")]); // fork mudou só b
         let proposed = commit_with(&id, &[("a", "2"), ("b", "1")]); // PR mudou só a
-        assert!(detect_conflicts(&head, &base, &proposed).is_empty());
+        assert_eq!(detect_conflicts(&head, &base, &proposed), [] as [String; 0]);
     }
 
     #[test]
@@ -3909,7 +3906,7 @@ mod tests {
         let base = commit_with(&id, &[("a", "1")]);
         let head = commit_with(&id, &[("a", "2")]);
         let proposed = commit_with(&id, &[("a", "2")]); // mesma mudança
-        assert!(detect_conflicts(&head, &base, &proposed).is_empty());
+        assert_eq!(detect_conflicts(&head, &base, &proposed), [] as [String; 0]);
     }
 
     #[test]

@@ -207,8 +207,7 @@ fn validate_private_directory(
         || data_dir == working_dir
         || working_dir.starts_with(&data_dir)
         || std::env::current_dir()
-            .ok()
-            .is_some_and(|current| current.canonicalize().ok().as_ref() == Some(&data_dir))
+            .is_ok_and(|current| current.canonicalize().ok().as_ref() == Some(&data_dir))
         || user_home().is_some_and(|home| home == data_dir)
     {
         bail!("o diretório de dados deve ser um diretório dedicado, não raiz/home/workdir");
@@ -442,7 +441,7 @@ mod tests {
 
 #[cfg(windows)]
 pub mod windows {
-    use super::*;
+    use super::{run, Context, Path, PathBuf, ServiceConfig, ServiceKind};
     use std::ffi::OsString;
     use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
@@ -475,12 +474,11 @@ pub mod windows {
             return;
         };
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-        let sender = std::sync::Arc::new(Mutex::new(Some(stop_tx)));
-        let handler_sender = sender.clone();
+        let handler_sender = std::sync::Arc::new(Mutex::new(Some(stop_tx)));
         let handler_status = std::sync::Arc::new(Mutex::new(None::<ServiceStatusHandle>));
         let callback_status = handler_status.clone();
-        let status_handle =
-            match service_control_handler::register(service_name(config.kind), move |control| {
+        let Ok(status_handle) =
+            service_control_handler::register(service_name(config.kind), move |control| {
                 match control {
                     ServiceControl::Stop | ServiceControl::Shutdown => {
                         if let Ok(status) = callback_status.lock() {
@@ -506,12 +504,12 @@ pub mod windows {
                     ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
                     _ => ServiceControlHandlerResult::NotImplemented,
                 }
-            }) {
-                Ok(handle) => handle,
-                Err(_) => return,
-            };
+            })
+        else {
+            return;
+        };
         if let Ok(mut status) = handler_status.lock() {
-            *status = Some(status_handle.clone());
+            *status = Some(status_handle);
         }
         let _ = status_handle.set_service_status(ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
@@ -523,12 +521,11 @@ pub mod windows {
             process_id: None,
         });
 
-        let runtime = match tokio::runtime::Builder::new_current_thread()
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-        {
-            Ok(runtime) => runtime,
-            Err(_) => return,
+        else {
+            return;
         };
         let result = runtime.block_on(run(&config_path, async move {
             let _ = stop_rx.await;
@@ -544,7 +541,7 @@ pub mod windows {
         });
     }
 
-    fn service_name(kind: ServiceKind) -> &'static str {
+    const fn service_name(kind: ServiceKind) -> &'static str {
         match kind {
             ServiceKind::Registry => "p2pgit-registry",
             ServiceKind::Daemon => "p2pgit-daemon",

@@ -53,6 +53,10 @@ default = []
 # Transporte Kademlia real (main.rs não depende dele no MVP local).
 network = ["dep:libp2p"]
 
+# `paste` 1.0.15 foi arquivado (RUSTSEC-2024-0436); a vendorização usa `pastey`.
+[patch.crates-io]
+netlink-packet-core = { path = "vendor/netlink-packet-core" }
+
 [lints.rust]
 warnings = "warn"
 

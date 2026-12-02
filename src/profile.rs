@@ -4,8 +4,9 @@ use anyhow::{ensure, Context};
 use rand::{rng, Rng};
 use ring::{aead, hmac, pbkdf2};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::fs;
 use std::{
-    fs,
     io::{self, IsTerminal, Read, Write},
     num::NonZeroU32,
     path::{Path, PathBuf},

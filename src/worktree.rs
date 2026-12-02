@@ -195,22 +195,19 @@ pub fn read_existing_file(root: &Dir, path: &Path) -> anyhow::Result<Option<File
         OpenOptions::new().read(true).follow(FollowSymlinks::No),
     )?;
     // Recheck on the opened handle; checking `symlink_metadata` alone is TOCTOU.
+    #[cfg(unix)]
     ensure_open_file_not_hardlink(&file)?;
     Ok(Some(file))
 }
 
+#[cfg(unix)]
 fn ensure_open_file_not_hardlink(file: &File) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        use cap_fs_ext::MetadataExt;
-        let metadata = file.metadata()?;
-        anyhow::ensure!(
-            metadata.nlink() == 1,
-            "arquivo com hardlink não pode ser lido com segurança"
-        );
-    }
-    #[cfg(not(unix))]
-    let _ = file;
+    use cap_fs_ext::MetadataExt;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        metadata.nlink() == 1,
+        "arquivo com hardlink não pode ser lido com segurança"
+    );
     Ok(())
 }
 

@@ -296,7 +296,7 @@ impl P2pNode {
                 .behaviour_mut()
                 .kademlia
                 .add_address(&relay_peer, strip_p2p(&relay));
-            let circuit_addr = relay.clone().with(libp2p::multiaddr::Protocol::P2pCircuit);
+            let circuit_addr = relay.with(libp2p::multiaddr::Protocol::P2pCircuit);
             swarm
                 .listen_on(circuit_addr.clone())
                 .with_context(|| format!("solicitando reserva no relay {circuit_addr}"))?;
@@ -1275,7 +1275,7 @@ where
                 message,
                 ..
             })) => {
-                let data = message.data.clone();
+                let data = message.data;
                 // 1. PR assinado destinado a este repositório?
                 if let Ok(pr) = serde_json::from_slice::<PullRequest>(&data) {
                     let targeted = own_address
@@ -1502,7 +1502,7 @@ mod tests {
     #[tokio::test]
     async fn relay_aware_behaviour_initializes_without_configured_relays() {
         let node = P2pNode::new(Vec::new(), Vec::new()).await.unwrap();
-        assert!(!node.listen_addrs().is_empty());
+        assert_ne!(node.listen_addrs(), [] as [libp2p::Multiaddr; 0]);
     }
 
     #[tokio::test]

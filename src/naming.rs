@@ -1513,7 +1513,10 @@ mod tests {
         assert!(validate_label("-invalid").is_err());
         assert!(validate_label("Uppercase").is_err());
         assert!(validate_label("name.with.dot").is_err());
-        assert!(validate_namespace("Open.P2PGIT").unwrap() == DEFAULT_NAMESPACE);
+        assert_eq!(
+            validate_namespace("Open.P2PGIT").unwrap(),
+            DEFAULT_NAMESPACE
+        );
     }
 
     #[test]
