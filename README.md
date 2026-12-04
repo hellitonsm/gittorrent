@@ -1,5 +1,7 @@
 # p2pgit — Git descentralizado sobre Torrent/DHT em Rust
 
+**Português (Brasil)** | [English](README.en.md)
+
 MVP de um sistema de controle de versão P2P que combina:
 
 - **Git**: DAG de commits, com `parent_hash` e um segundo pai nos merges.
@@ -120,7 +122,7 @@ precisam de backup separado.
 | `p2pgit show [hash]` | Mostra detalhes e arquivos de um commit (padrão: HEAD). |
 | `p2pgit checkout <hash>` | Exige um histórico completo e válido, verifica o snapshot e restaura o diretório de trabalho (HEAD detached). |
 | `p2pgit clone <alvo> [--registry <host:porta> --registry-key <hex> --registry-ca <ca.pem>] [--registry-tls] [--out clone] [--bootstrap <addr>...] [--relay <multiaddr>...] [--depth N]` | Valida e clona um commit (arquivo `.json`, endereço `.p2pgit` ou alias); resolução remota usa TLS. |
-| `p2pgit create-pr <endereço> [--out pr.json] [--bootstrap <addr>...] [--relay <multiaddr>...]` | Gera um PR v2 **assinado pela chave do fork**, com prova de ancestralidade; o arquivo padrão fica em `.p2pgit/outbox/`. Com a feature `network`, publica na DHT (`pr:<alvo>#<id>` + índice `<alvo>#prs`) e no gossipsub. Se recusado, o fork permanece válido. |
+| `p2pgit create-pr <endereço> [--out pr.json] [--bootstrap <addr>...] [--relay <multiaddr>...]` | Gera um PR v2 **assinado pela chave do fork**, com prova de ancestralidade; o arquivo padrão fica em `.p2pgit/outbox/`. Com a feature `network`, publica na DHT (`pr:<alvo>#<id>` + índices `<alvo>#prs` e `<alvo>#prs/v2`) e no gossipsub. Se recusado, o fork permanece válido. |
 | `p2pgit approve-pr <pr.json>` | Exige assinaturas e ancestralidade válidas, base no histórico do destino e arquivos locais sem alterações conflitantes; preserva os objetos recebidos e assina um merge com dois pais. Recusa dados ausentes e conflitos. |
 | `p2pgit list-prs [--bootstrap <addr>...] [--relay <multiaddr>...]` | Lista PRs v2 do destino, revalidando assinaturas e provas de ancestralidade (índice DHT + inbox). |
 | `p2pgit status` | Mostra endereço, chave pública, HEAD e aliases. |
@@ -306,8 +308,9 @@ mkdir -p "$HOME/.p2pgit/services"
   --relay "/ip4/203.0.113.20/tcp/4001/p2p/<relay-peer-id>"
 ```
 
-Linux installs user `systemd` units (`systemctl --user`); macOS installs a
-per-user `launchd` LaunchAgent, active while that user is logged in:
+No Linux, são instaladas unidades de usuário do `systemd` (`systemctl --user`);
+no macOS, um LaunchAgent do `launchd` é instalado para o usuário e fica ativo
+enquanto ele estiver conectado:
 
 ```bash
 sh scripts/p2pgit-service.sh install registry "$HOME/.p2pgit/services/registry.json" "$BIN"
@@ -318,13 +321,13 @@ sh scripts/p2pgit-service.sh start registry "$HOME/.p2pgit/services/registry.jso
 sh scripts/p2pgit-service.sh remove registry "$HOME/.p2pgit/services/registry.json" "$BIN"
 ```
 
-On Windows, build the binary with `cargo build --release --features network`,
-then run PowerShell **as Administrator**. Each SCM service runs under its own
-virtual service account (`NT SERVICE\p2pgit-registry` or
-`NT SERVICE\p2pgit-daemon`), without a stored password. The installer grants
-that account access only to its config, dedicated data directory, executable,
-and required working/TLS paths. Runtime ACL hardening retains the service's
-specific rights while keeping config and key files private:
+No Windows, compile o binário com `cargo build --release --features network`
+e execute o PowerShell **como Administrador**. Cada serviço SCM usa sua própria
+conta virtual (`NT SERVICE\p2pgit-registry` ou `NT SERVICE\p2pgit-daemon`),
+sem senha armazenada. O instalador concede à conta acesso apenas à configuração,
+ao diretório de dados dedicado, ao executável e aos caminhos de trabalho e TLS
+necessários. A proteção de ACL em execução preserva as permissões específicas
+do serviço e mantém privados os arquivos de configuração e chave:
 
 ```powershell
 $bin = (Resolve-Path .\target\release\git_torrent.exe).Path
@@ -342,20 +345,18 @@ New-Item -ItemType Directory -Force $configDir | Out-Null
 .\scripts\p2pgit-service.ps1 remove registry "$configDir\registry.json" $bin
 ```
 
-For a P2P service, use `daemon` and add `--bootstrap` and one or more
-`--relay <multiaddr>` options; its `--working-dir` must be the repository to
-seed. Daemon services require a binary built with `--features network`. The
-systemd and launchd units restart on failure and handle SIGTERM; Windows uses
-the Service Control Manager and gracefully stops its Tokio task on Stop or
-Shutdown; the installer configures SCM restart actions after failures. These
-scripts install service definitions, not MSI/DEB/RPM/PKG
-packages. They were not exercised against systemd/launchd/SCM in this Windows
-environment; those OS-level steps must be validated on their target platforms.
-Windows virtual accounts require a supported Windows SCM and an elevated
-administrator for installation. The SCM creates/manages the account and its
-service logon; the script never accepts or stores a password. If an existing
-installation used LocalSystem, remove/reinstall the service to apply the new
-identity and ACL grants.
+Para um serviço P2P, use `daemon` e acrescente `--bootstrap` e uma ou mais
+opções `--relay <multiaddr>`; o `--working-dir` deve ser o repositório a semear.
+O serviço daemon requer um binário compilado com `--features network`. As
+unidades systemd e launchd reiniciam após falhas e tratam SIGTERM; no Windows,
+o Service Control Manager encerra a tarefa Tokio de forma controlada nos eventos
+Stop ou Shutdown, e o instalador configura ações de reinício após falhas. Os
+scripts instalam definições de serviço, não pacotes MSI/DEB/RPM/PKG. As etapas
+de systemd, launchd e SCM devem ser validadas nas respectivas plataformas.
+Contas virtuais exigem suporte do SCM do Windows e privilégios de administrador
+na instalação. O SCM cria e gerencia a conta e seu logon; o script não aceita
+nem armazena senhas. Se uma instalação existente usava LocalSystem, remova e
+reinstale o serviço para aplicar a nova identidade e as permissões de ACL.
 
 ## Fluxo básico
 
@@ -445,6 +446,8 @@ histórico do destino e históricos incompletos. Alterações independentes são
 preservadas; conflitos em arquivos ou manifests exigem resolução manual.
 Mudanças locais sem commit e arquivos não rastreados que seriam substituídos
 também bloqueiam a operação. O merge conserva os dois pais e os objetos do fork.
+
+O índice ampliado usa `<alvo>#prs/v2`; clientes atuais mesclam seus IDs com os do índice legado `<alvo>#prs`. Enquanto houver espaço e a atualização for segura, os novos PRs também entram no array legado, limitado a 256 IDs. Quando ele estiver cheio, novos PRs ficam apenas no índice v2 e clientes antigos precisam ser atualizados para descobri-los e para publicar quando o índice legado estiver cheio. Se shards estiverem temporariamente indisponíveis, a listagem pode ser parcial até retornarem. Para evitar sobrescrever entradas não observadas, uma consulta de índice com pares que falharam ou ficaram pendentes impede a substituição dessa raiz; tente novamente quando uma consulta completa for possível. Se réplicas válidas somarem mais de 4096 raízes distintas, a listagem será parcial e a atualização será recusada para não perder referências.
 
 ## `.p2pdeps` — repositórios essenciais linkados
 

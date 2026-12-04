@@ -104,7 +104,10 @@ trabalho, mantendo o HEAD anterior se a operação não o publicou.
 | `<endereço>#<hash>` | Registro compatível de commit assinado pelo dono do endereço |
 | `alias:<namespace>:<alias>` | Alias assinado e envelope com sequência |
 | `pr:<destino>#<pr_id>` | PR v2 completo |
-| `<destino>#prs` | Índice compartilhado de IDs de PRs |
+| `<destino>#prs` | Índice legado: array de até 256 IDs de PRs |
+| `<destino>#prs/v2` | Índice ampliado, com suporte a shards e raízes incompletas |
+
+Clientes atuais mesclam os dois índices. Publicações também atualizam o array legado enquanto houver espaço e todas as suas réplicas observadas forem compatíveis; ao atingir 256 entradas, novos IDs ficam apenas no v2. Clientes antigos precisam ser atualizados para descobrir esses PRs e publicar quando o índice legado estiver cheio. A migração preserva IDs legados recuperáveis no índice v2 e não sobrescreve raízes legadas incompletas. Uma consulta de raiz com falhas de pares, requisições pendentes ou respostas descartadas é inconclusiva e não autoriza sobrescrever essa raiz; a listagem pode retornar dados parciais. Se a expansão de réplicas válidas exceder o orçamento agregado de 4096 raízes distintas, a escrita também é recusada, pois as referências omitidas não poderiam ser preservadas.
 
 O HEAD assinado usa domínio `p2pgit head v2\0` e uma tupla JSON contendo versão,
 endereço, sequência e hash do commit. Autor do commit, signatário e endereço

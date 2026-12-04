@@ -70,7 +70,13 @@ canonical `.p2pgit`, `MAX_PR_INDEX_ENTRIES`, retry, `put_record`, `append_pr_ind
 `pr.is_valid`, `append`, `parse`, `list`, `append_pr_index`, `pr.is_valid`.
 **Pendente:** sem rollback distribuído. `put_record` antes de `append_pr_index`;
 sem `remove_record`; sem compare-and-swap DHT. Falha pode deixar registro não
-listado até retry. Teste real `publish_pr + list_prs`, conflito e retry pendente.
+listado até repetir `publish_pr`; as tentativas releem cópias remotas, mesclam
+atualizações observadas mesmo quando o ID já está publicado. A confirmação exige
+uma cópia remota individual com o índice completo, e resultados parciais são
+mantidos quando o lookup atinge o prazo local. Read-back/retry continuam best
+effort e não impedem perda de atualização simultânea no índice. Testes loopback
+reais cobrem
+`publish_pr + list_prs`, retry após publicar só o registro e publicação concorrente.
 **Parcial.**
 
 ### 2. `.binary`, `.p2pdeps`, `HEAD`
@@ -185,7 +191,12 @@ compacto reconstruído na leitura; formato antigo continua aceito).
 `HEAD`; rearm antes do rollback, `checkout`, `apply_pr`. **Qual estado prevalece após falha:** ver doc do
 módulo `transaction.rs`. **Pendente:** diretórios vazios
 deixados por rollback; atomicidade rede+disco; `fsync` de diretório em
-Windows/sistemas sem `sync_all` em handle de diretório.
+Windows/sistemas sem `sync_all` em handle de diretório. `tests/transaction_recovery.rs`
+simula reinício em cada estado persistido (`prepared`, operação em andamento,
+aplicada e `committed`) e backup ausente; testes unitários cobrem rollback parcial
+e destino bloqueado. CI executa transações no Windows, mas isso não simula
+interrupção de energia: sem flush de diretório, durabilidade após power-loss no
+Windows continua sem garantia e requer validação específica no sistema.
 
 ### 10. `checkout`, `HEAD`, untracked
 
@@ -257,11 +268,12 @@ docs incompletos. **Parcial.**
 
 ### 16. Testes
 
-**Implementado/atualizado:** `pr_id` full vs 16; `md5`/SHA-256; `worktree`;
+**Implementado/atualizado:** `pr_id` full vs 16; publicação/listagem concorrente
+de PRs na DHT; recovery em reinício e estados transacionais; `md5`/SHA-256; `worktree`;
 `safe_path`; `fsutil`; `read_private_json`; `save_commit`; `apply_files`;
 `BinaryManifestEntry`; `LinkedRepository`; Go `recoveryPayload`; `wordGrid`;
-`commitGraph`. **Pendente:** testes específicos para `publish_pr+list_prs`,
-rollback parcial, hardlink/TOCTOU, `.binary` SHA-256, `.p2pdeps`, `fetch-binaries`
+`commitGraph`. **Pendente:** rollback parcial, hardlink/TOCTOU, `.binary` SHA-256,
+`.p2pdeps`, `fetch-binaries`
 failed, TOCTOU privado, legacy inconsistente, Go merge/corrupt/symlink,
 recovery no-clobber, `read_manifest` limite, `apply_files` rollback. **Parcial.**
 

@@ -189,6 +189,13 @@ enum Commands {
         /// Multiaddr de relay operado/confiável; pode ser repetida
         #[arg(long = "relay", value_name = "MULTIADDR")]
         relays: Vec<String>,
+        /// Cursor estável de paginação: retoma após este `pr_id` ordenado
+        /// (use o `next_cursor` da página anterior; padrão: primeira página)
+        #[arg(long)]
+        after: Option<String>,
+        /// Máximo de IDs do índice a processar nesta página (limitado ao teto interno; padrão 256)
+        #[arg(long, default_value_t = 256)]
+        limit: usize,
     },
     /// Mostra o endereço, a chave pública e o estado atual do repositório
     Status {
@@ -2917,7 +2924,12 @@ async fn main() -> anyhow::Result<()> {
             );
         }
 
-        Commands::ListPrs { bootstrap, relays } => {
+        Commands::ListPrs {
+            bootstrap,
+            relays,
+            after,
+            limit,
+        } => {
             let id = read_identity()?;
 
             // 1. Inbox local (PRs recebidos pelo daemon via gossipsub).
@@ -2928,49 +2940,59 @@ async fn main() -> anyhow::Result<()> {
                     Err(error) => return Err(error.into()),
                 };
 
-            // 2. Índice de PRs na DHT (caminho determinístico).
+            // 2. Índice de PRs na DHT (caminho determinístico), paginado.
+            // `after` é consumido num dos ramos cfg abaixo; a mensagem de
+            // paginação precisa saber se já havia cursor.
+            let had_after_cursor = after.is_some();
             #[cfg(feature = "network")]
-            let from_dht: Vec<PullRequest> = {
+            let (from_dht, dht_has_more, dht_next_cursor, dht_failed_ids, dht_index_incomplete): (
+                Vec<PullRequest>,
+                bool,
+                Option<String>,
+                Vec<String>,
+                bool,
+            ) = {
                 let boot = if bootstrap.is_empty() {
                     p2p::default_bootstrap()
                 } else {
                     bootstrap
                 };
-                match p2p::list_prs(&id.onion_like_address, &boot, &relays).await {
-                    Ok(prs) => prs,
+                match p2p::list_prs_page(
+                    &id.onion_like_address,
+                    &boot,
+                    &relays,
+                    after.as_deref(),
+                    limit,
+                )
+                .await
+                {
+                    Ok(page) => (
+                        page.prs,
+                        page.has_more,
+                        page.next_cursor,
+                        page.failed_ids,
+                        page.index_incomplete,
+                    ),
                     Err(e) => {
                         warn!("[pr] índice de PRs não consultado: {}", e);
-                        Vec::new()
+                        (Vec::new(), false, None, Vec::new(), false)
                     }
                 }
             };
             #[cfg(not(feature = "network"))]
-            let from_dht: Vec<PullRequest> = {
-                let _ = (bootstrap, relays);
-                Vec::new()
+            let (from_dht, dht_has_more, dht_next_cursor, dht_failed_ids, dht_index_incomplete): (
+                Vec<PullRequest>,
+                bool,
+                Option<String>,
+                Vec<String>,
+                bool,
+            ) = {
+                let _ = (bootstrap, relays, after, limit);
+                (Vec::new(), false, None, Vec::new(), false)
             };
 
-            // 3. Mescla e revalida TUDO (nada da rede entra sem validação).
-            let mut seen: HashSet<&str> = HashSet::new();
-            let mut valid: Vec<&PullRequest> = Vec::new();
-            for p in from_dht.iter().chain(inbox.iter()) {
-                if seen.insert(p.pr_id.as_str())
-                    && p.target_repo_address == id.onion_like_address
-                    && p.is_valid()
-                {
-                    valid.push(p);
-                }
-            }
-
-            if valid.is_empty() {
-                info!(
-                    "Nenhum PR válido para {} (o daemon precisa estar ouvindo 'p2pgit/pr/{}/v2').",
-                    id.onion_like_address, id.onion_like_address
-                );
-                return Ok(());
-            }
-            info!("{} PR(s) para {}:", valid.len(), id.onion_like_address);
-            for p in &valid {
+            // Revalida TUDO (nada da rede entra sem validação).
+            let print_pr = |p: &PullRequest| {
                 info!(
                     "  {} | fork {} | HEAD do fork {} | \"{}\"",
                     p.pr_id,
@@ -2980,6 +3002,90 @@ async fn main() -> anyhow::Result<()> {
                 );
                 for path in p.proposed_commit.files.keys() {
                     info!("      arquivo: {}", path);
+                }
+            };
+
+            // P2: output da DHT PAGINADO (`--after`/`--limit`)...
+            let mut seen_dht: HashSet<&str> = HashSet::new();
+            let mut dht_valid: Vec<&PullRequest> = Vec::new();
+            for p in &from_dht {
+                if seen_dht.insert(p.pr_id.as_str())
+                    && p.target_repo_address == id.onion_like_address
+                    && p.is_valid()
+                {
+                    dht_valid.push(p);
+                }
+            }
+            if dht_valid.is_empty() {
+                info!(
+                    "Nenhum PR válido nesta página (DHT) para {} (o daemon precisa estar ouvindo 'p2pgit/pr/{}/v2').",
+                    id.onion_like_address, id.onion_like_address
+                );
+            } else {
+                info!(
+                    "{} PR(s) (DHT, página) para {}:",
+                    dht_valid.len(),
+                    id.onion_like_address
+                );
+                for p in &dht_valid {
+                    print_pr(p);
+                }
+            }
+            // P2: não esconder resultado truncado — indica se há outra página.
+            // Uma página pode vir vazia mesmo com mais páginas adiante.
+            if dht_has_more {
+                if let Some(cursor) = &dht_next_cursor {
+                    if had_after_cursor {
+                        // O comando atual JÁ tem `--after`: instruir a "adicionar"
+                        // outro faria o Clap rejeitar a linha de comando.
+                        info!(
+                            "Mais PRs disponíveis; repita seu comando `list-prs` trocando o valor de `--after` por {cursor} (mantenha `--bootstrap`/`--relay`)."
+                        );
+                    } else {
+                        info!(
+                            "Mais PRs disponíveis; repita seu comando `list-prs` original                          adicionando `--after {cursor}` (mantenha `--bootstrap`/`--relay`)."
+                        );
+                    }
+                } else {
+                    info!("Mais PRs disponíveis na próxima página.");
+                }
+            }
+            // P2: IDs cuja busca falhou/indisponível NÃO são silenciosamente
+            // perdidos; re-tentáveis individualmente sem só seguir o cursor.
+            if !dht_failed_ids.is_empty() {
+                info!(
+                    "{} ID(s) com falha de busca nesta página (re-tente individualmente): {}",
+                    dht_failed_ids.len(),
+                    dht_failed_ids.join(", ")
+                );
+            }
+            // Uma versão do índice ou uma raiz shardada pode estar indisponível.
+            if dht_index_incomplete {
+                warn!(
+                    "[pr] índice de PRs incompleto na DHT: uma versão ou raiz do índice está indisponível; esta página pode omitir PRs."
+                );
+            }
+
+            // P2#2: inbox local SEPARADO da saída paginada da DHT; NÃO filtrado
+            // por `--after`/`--limit` nem repetido como parte da paginação DHT.
+            let mut inbox_valid: Vec<&PullRequest> = Vec::new();
+            let mut seen_inbox: HashSet<&str> = seen_dht;
+            for p in &inbox {
+                if seen_inbox.insert(p.pr_id.as_str())
+                    && p.target_repo_address == id.onion_like_address
+                    && p.is_valid()
+                {
+                    inbox_valid.push(p);
+                }
+            }
+            if !inbox_valid.is_empty() {
+                info!(
+                    "+ {} PR(s) do inbox local (não paginado; separado da DHT) para {}:",
+                    inbox_valid.len(),
+                    id.onion_like_address
+                );
+                for p in &inbox_valid {
+                    print_pr(p);
                 }
             }
         }
@@ -3496,6 +3602,38 @@ async fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn list_prs_cli_exposes_pagination_flags() {
+        use clap::Parser;
+
+        // Sem flags: primeira página (sem cursor, teto interno).
+        let cli = Cli::parse_from(["p2pgit", "list-prs"]);
+        match cli.command {
+            Commands::ListPrs { after, limit, .. } => {
+                assert_eq!(after, None);
+                assert_eq!(limit, 256);
+            }
+            _ => panic!("esperado ListPrs"),
+        }
+
+        // Com flags: página seguinte reachable pela CLI via cursor `--after`.
+        let cli = Cli::parse_from([
+            "p2pgit",
+            "list-prs",
+            "--after",
+            &"a".repeat(64),
+            "--limit",
+            "256",
+        ]);
+        match cli.command {
+            Commands::ListPrs { after, limit, .. } => {
+                assert_eq!(after.as_deref(), Some("a".repeat(64).as_str()));
+                assert_eq!(limit, 256);
+            }
+            _ => panic!("esperado ListPrs"),
+        }
+    }
 
     #[test]
     fn readers_share_lock_after_recovery_when_no_recovery_is_needed() {
