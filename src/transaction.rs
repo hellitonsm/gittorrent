@@ -497,7 +497,7 @@ fn rollback_state(
                         &mut first_error,
                         error.context(format!(
                             "backup {} não pôde ser lido para {}",
-                            &name, op.path
+                            name, op.path
                         )),
                     );
                 }

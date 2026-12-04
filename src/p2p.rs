@@ -260,8 +260,63 @@ fn retain_record_candidate(
 
 /// A finished query is safe to use as a complete replica set only when
 /// every contacted peer responded and no reply was dropped by our budget.
-fn record_lookup_complete(successes: u32, failures: u32, pending: u32, truncated: bool) -> bool {
+const fn record_lookup_complete(
+    successes: u32,
+    failures: u32,
+    pending: u32,
+    truncated: bool,
+) -> bool {
     successes > 0 && failures == 0 && pending == 0 && !truncated
+}
+
+type ShardReplicaSet = (Vec<Vec<u8>>, Vec<Vec<u8>>, bool);
+
+struct PendingShardLookup {
+    key: String,
+    remote: Vec<Vec<u8>>,
+    local: Vec<Vec<u8>>,
+    attempts: u32,
+    bytes: usize,
+    /// A response existed but was discarded because of the byte budget.
+    overflowed: bool,
+}
+
+fn retain_shard_record(
+    pending: &mut PendingShardLookup,
+    record: kad::PeerRecord,
+    total: &mut usize,
+) {
+    let value = record.record.value;
+    let known = pending.remote.contains(&value) || pending.local.contains(&value);
+    if !known
+        && (value.len() > MAX_INDEX_SHARD_RECORD_BYTES
+            || pending.bytes + value.len() > MAX_INDEX_SHARD_KEY_BYTES
+            || *total + value.len() > MAX_INDEX_SHARD_TOTAL_BYTES)
+    {
+        pending.overflowed = true;
+        return;
+    }
+    let records = if record.peer.is_some() {
+        &mut pending.remote
+    } else {
+        &mut pending.local
+    };
+    if !records.contains(&value) {
+        if !known {
+            pending.bytes += value.len();
+            *total += value.len();
+        }
+        records.push(value);
+    }
+}
+
+fn completed_shard_lookup(
+    pending: PendingShardLookup,
+    stats: &kad::QueryStats,
+) -> (String, ShardReplicaSet) {
+    let has_records = !pending.remote.is_empty() || !pending.local.is_empty();
+    let absent = proven_absent(stats, pending.overflowed, has_records);
+    (pending.key, (pending.remote, pending.local, absent))
 }
 
 impl P2pNode {
@@ -734,23 +789,11 @@ impl P2pNode {
         keys: &[String],
         deadline: Instant,
     ) -> anyhow::Result<Vec<(String, Vec<Vec<u8>>, Vec<Vec<u8>>, bool)>> {
-        struct Pending {
-            key: String,
-            remote: Vec<Vec<u8>>,
-            local: Vec<Vec<u8>>,
-            attempts: u32,
-            bytes: usize,
-            /// Alguma resposta deste shard foi DESCARTADA por orçamento de
-            /// bytes: o registro existe, mas não pôde ser retido. Nesse caso
-            /// a ausência NÃO está provada — a raiz deve ser tratada como
-            /// incompleta, nunca como fabricada/expirada.
-            overflowed: bool,
-        }
-        let mut pending: HashMap<kad::QueryId, Pending> = HashMap::new();
+        let mut pending: HashMap<kad::QueryId, PendingShardLookup> = HashMap::new();
         // Registros de queries já encerradas ( Finished/erro sem retry ).
         // O bool = ausência comprovada (ver `proven_absent`; distinção
         // crucial p/ raízes shardadas fabricadas vs. degradadas).
-        let mut finished: HashMap<String, (Vec<Vec<u8>>, Vec<Vec<u8>>, bool)> = HashMap::new();
+        let mut finished: HashMap<String, ShardReplicaSet> = HashMap::new();
         // Teto agregado de bytes retidos: uma raiz hostil pode anunciar 256
         // shards e servir valores de quase MAX_RECORD_BYTES cada — sem estes
         // limites um único lookup alocaria GiBs antes de qualquer validação.
@@ -766,25 +809,22 @@ impl P2pNode {
                 let Some(key) = queue.pop_front() else {
                     break;
                 };
-                match self
+                if let Ok(qid) = self
                     .send_command(|tx| NodeCommand::StartGetRecord(key.clone(), tx))
                     .await
                 {
-                    Ok(qid) => {
-                        pending.insert(
-                            qid,
-                            Pending {
-                                key,
-                                remote: Vec::new(),
-                                local: Vec::new(),
-                                attempts: 1,
-                                bytes: 0,
-                                overflowed: false,
-                            },
-                        );
-                    }
-                    Err(_) => {} // chave sem query: volta vazia no resultado
-                }
+                    pending.insert(
+                        qid,
+                        PendingShardLookup {
+                            key,
+                            remote: Vec::new(),
+                            local: Vec::new(),
+                            attempts: 1,
+                            bytes: 0,
+                            overflowed: false,
+                        },
+                    );
+                } // chave sem query: volta vazia no resultado
             }
             if pending.is_empty() {
                 break;
@@ -803,61 +843,16 @@ impl P2pNode {
                 )))) => {
                     match result {
                         kad::QueryResult::GetRecord(Ok(kad::GetRecordOk::FoundRecord(record))) => {
-                            let value = record.record.value;
                             if let Some(p) = pending.get_mut(&id) {
-                                // O mesmo valor servido pela store local E por
-                                // um par remoto conta UMA vez no orçamento —
-                                // sem isso um índice grande confirmaria a
-                                // própria publicação duas vezes e estouraria
-                                // o teto, descartando as respostas remotas.
-                                // A proveniência é mantida: o valor entra nas
-                                // listas das fontes que o serviram.
-                                let known = p.remote.contains(&value) || p.local.contains(&value);
-                                // Descarta antes de reter: registro acima do teto
-                                // por shard, estourando o teto por chave ou o
-                                // agregado do lote nunca entra no cache — mas
-                                // conta como evidência de que o shard EXISTE.
-                                if !known
-                                    && (value.len() > MAX_INDEX_SHARD_RECORD_BYTES
-                                        || p.bytes + value.len() > MAX_INDEX_SHARD_KEY_BYTES
-                                        || total_bytes + value.len() > MAX_INDEX_SHARD_TOTAL_BYTES)
-                                {
-                                    p.overflowed = true;
-                                    continue;
-                                }
-                                let records = if record.peer.is_some() {
-                                    &mut p.remote
-                                } else {
-                                    &mut p.local
-                                };
-                                if !records.contains(&value) {
-                                    if !known {
-                                        p.bytes += value.len();
-                                        total_bytes += value.len();
-                                    }
-                                    records.push(value);
-                                }
+                                retain_shard_record(p, record, &mut total_bytes);
                             }
                         }
                         kad::QueryResult::GetRecord(Ok(
                             kad::GetRecordOk::FinishedWithNoAdditionalRecord { .. },
                         )) => {
                             if let Some(p) = pending.remove(&id) {
-                                // A query completou; "sem registros" só é
-                                // ausência COMPROVADA quando TODO par consultado
-                                // respondeu (num_failures == 0 — uma falha
-                                // indica par inalcançável que pode deter o
-                                // shard) e nenhuma resposta foi descartada
-                                // por orçamento de bytes.
-                                let has_records = !p.remote.is_empty() || !p.local.is_empty();
-                                finished.insert(
-                                    p.key,
-                                    (
-                                        p.remote,
-                                        p.local,
-                                        proven_absent(&stats, p.overflowed, has_records),
-                                    ),
-                                );
+                                let (key, records) = completed_shard_lookup(p, &stats);
+                                finished.insert(key, records);
                             }
                         }
                         kad::QueryResult::GetRecord(Err(error)) => {
@@ -868,64 +863,15 @@ impl P2pNode {
                             // `proven_absent`.
                             if matches!(error, kad::GetRecordError::NotFound { .. }) {
                                 if let Some(p) = pending.remove(&id) {
-                                    let has_records = !p.remote.is_empty() || !p.local.is_empty();
-                                    finished.insert(
-                                        p.key,
-                                        (
-                                            p.remote,
-                                            p.local,
-                                            proven_absent(&stats, p.overflowed, has_records),
-                                        ),
-                                    );
+                                    let (key, records) = completed_shard_lookup(p, &stats);
+                                    finished.insert(key, records);
                                 }
                                 continue;
                             }
-                            // reemite a query se nenhum par respondeu, como
-                            // no método unitário; mantém registros parciais.
-                            let retry = pending.get_mut(&id).and_then(|p| {
-                                (stats.num_successes() == 0 && p.attempts < GET_ATTEMPTS).then(
-                                    || {
-                                        p.attempts += 1;
-                                        (
-                                            p.key.clone(),
-                                            p.attempts,
-                                            p.bytes,
-                                            p.overflowed,
-                                            std::mem::take(&mut p.remote),
-                                            std::mem::take(&mut p.local),
-                                        )
-                                    },
-                                )
-                            });
-                            match retry {
-                                Some((key, attempts, bytes, overflowed, remote, local)) => {
-                                    pending.remove(&id);
-                                    if let Ok(new_qid) = self
-                                        .send_command(|tx| {
-                                            NodeCommand::StartGetRecord(key.clone(), tx)
-                                        })
-                                        .await
-                                    {
-                                        pending.insert(
-                                            new_qid,
-                                            Pending {
-                                                key,
-                                                remote,
-                                                local,
-                                                attempts,
-                                                bytes,
-                                                overflowed,
-                                            },
-                                        );
-                                    }
-                                }
-                                None => {
-                                    if let Some(p) = pending.remove(&id) {
-                                        // Query falhou: vazio aqui NÃO prova
-                                        // ausência — a chave fica
-                                        // "inconclusiva".
-                                        finished.insert(p.key, (p.remote, p.local, false));
-                                    }
+                            // Falhas sem resposta podem ser tentadas novamente.
+                            if !self.retry_shard_lookup(&mut pending, id, &stats).await {
+                                if let Some(p) = pending.remove(&id) {
+                                    finished.insert(p.key, (p.remote, p.local, false));
                                 }
                             }
                         }
@@ -948,6 +894,37 @@ impl P2pNode {
                 (key.clone(), remote, local, proven_absent)
             })
             .collect())
+    }
+
+    async fn retry_shard_lookup(
+        &self,
+        pending: &mut HashMap<kad::QueryId, PendingShardLookup>,
+        id: kad::QueryId,
+        stats: &kad::QueryStats,
+    ) -> bool {
+        let Some(previous) = pending.get_mut(&id) else {
+            return false;
+        };
+        if stats.num_successes() != 0 || previous.attempts >= GET_ATTEMPTS {
+            return false;
+        }
+        previous.attempts += 1;
+        let retry = PendingShardLookup {
+            key: previous.key.clone(),
+            remote: std::mem::take(&mut previous.remote),
+            local: std::mem::take(&mut previous.local),
+            attempts: previous.attempts,
+            bytes: previous.bytes,
+            overflowed: previous.overflowed,
+        };
+        pending.remove(&id);
+        if let Ok(new_qid) = self
+            .send_command(|tx| NodeCommand::StartGetRecord(retry.key.clone(), tx))
+            .await
+        {
+            pending.insert(new_qid, retry);
+        }
+        true
     }
 
     /// Versão em lote de `put_record` para os shards do índice: dispara os
@@ -994,8 +971,7 @@ impl P2pNode {
                 break;
             }
             match tokio::time::timeout(remaining, self.events.recv()).await {
-                Err(_) => break,
-                Ok(None) => break,
+                Err(_) | Ok(None) => break,
                 Ok(Some(SwarmEvent::Behaviour(BehaviourEvent::Kademlia(
                     kad::Event::OutboundQueryProgressed { id, result, .. },
                 )))) => {
@@ -1712,18 +1688,13 @@ fn merge_pr_index_candidates(candidates: Vec<Vec<String>>) -> Vec<String> {
     index
 }
 
-/// Lê o índice para LISTAGEM: mescla as raízes UTILIZÁVEIS — registro único
-/// (`key` → array legado) e/ou índices shardados (legado `key` → nº de shards
-/// + `key#s/N`; versionado `key` → `{"shards","gen"}` + `key#s/<gen>/N`;
-/// content-addressed `key` → `{"n","h"}` + `key#s/<hash>`) —
-/// ordenado/deduplicado. Cada raiz shardada é uma candidata independente: só
-/// contribui se TODOS os seus shards tiverem ao menos uma réplica válida e, no
-/// caso versionado, se o conteúdo reconstruído conferir com a geração
-/// anunciada. Uma raiz incompleta/corrompida é descartada sem invalidar raízes
-/// saudáveis de outras réplicas, e nunca é mesclada parcialmente (o que
-/// omitiria PRs). Erro só quando nenhuma raiz utilizável existe; nenhuma raiz
-/// (`records` vazio) não é erro. O segundo elemento da tupla conta raízes
-/// reconhecidas descartadas por incompletas.
+/// Lê e mescla raízes utilizáveis para listagem. Aceita o array legado e os
+/// formatos shardados legado, versionado e endereçado por conteúdo. Cada raiz
+/// shardada só contribui quando todos os shards são válidos e, se versionada,
+/// quando o conteúdo reconstruído confere com a geração anunciada.
+/// Raízes incompletas não invalidam réplicas saudáveis nem são mescladas pela
+/// metade. Retorna erro quando nenhuma raiz utilizável existe; um índice sem
+/// registros é vazio. O segundo elemento conta as raízes incompletas.
 async fn read_pr_index_merged(
     node: &mut P2pNode,
     key: &str,
@@ -1832,16 +1803,18 @@ enum CandidateSpec {
     },
 }
 
+struct PrIndexPlan {
+    specs: Vec<(Vec<u8>, CandidateSpec)>,
+    shard_keys: Vec<String>,
+    budget_exceeded_roots: Vec<Vec<u8>>,
+    recognized_root: bool,
+}
+
 fn plan_pr_index_candidates(
     key: &str,
     roots: &[Vec<u8>],
     shard_key_budget: usize,
-) -> anyhow::Result<(
-    Vec<(Vec<u8>, CandidateSpec)>,
-    Vec<String>,
-    Vec<Vec<u8>>,
-    bool,
-)> {
+) -> anyhow::Result<PrIndexPlan> {
     let mut specs: Vec<(Vec<u8>, CandidateSpec)> = Vec::new();
     let mut all_shard_keys: Vec<String> = Vec::new();
     let mut recognized_root = false;
@@ -1864,7 +1837,7 @@ fn plan_pr_index_candidates(
         match classified {
             // índice único (formato legado): `key` → array de ids.
             PrIndexRoot::Single => {
-                specs.push((root.clone(), CandidateSpec::Single(parse_pr_index(root)?)))
+                specs.push((root.clone(), CandidateSpec::Single(parse_pr_index(root)?)));
             }
             PrIndexRoot::Shards { count } => {
                 let keys: Vec<String> = (0..count)
@@ -1909,12 +1882,12 @@ fn plan_pr_index_candidates(
     all_shard_keys.sort_unstable();
     all_shard_keys.dedup();
 
-    Ok((
+    Ok(PrIndexPlan {
         specs,
-        all_shard_keys,
+        shard_keys: all_shard_keys,
         budget_exceeded_roots,
         recognized_root,
-    ))
+    })
 }
 
 /// Expande réplicas independentemente, priorizando as raízes atuais de
@@ -2008,6 +1981,144 @@ fn expand_pr_index_roots(root_records: &[Vec<u8>]) -> anyhow::Result<(Vec<Vec<u8
     Ok((expanded, rejected, omitted_valid_root))
 }
 
+struct IndexShardData {
+    records: HashMap<String, Vec<Vec<u8>>>,
+    absent: HashSet<String>,
+    error: Option<String>,
+}
+
+async fn fetch_index_shards(
+    node: &mut P2pNode,
+    keys: &[String],
+    deadline: Instant,
+    remote_only: bool,
+) -> IndexShardData {
+    let mut data = IndexShardData {
+        records: HashMap::new(),
+        absent: HashSet::new(),
+        error: None,
+    };
+    if !keys.is_empty() {
+        match node.get_record_candidates_batch(keys, deadline).await {
+            Ok(fetched) => {
+                for (key, mut remote, local, proven_absent) in fetched {
+                    if proven_absent {
+                        data.absent.insert(key.clone());
+                    }
+                    if !remote_only {
+                        remote.extend(local);
+                    }
+                    data.records.insert(key, remote);
+                }
+            }
+            Err(error) => {
+                eprintln!("[pr] falha ao ler shards do índice de PRs: {error}");
+                data.error = Some(error.to_string());
+            }
+        }
+    }
+    data
+}
+
+fn reconstruct_content_shards(
+    keys: &[String],
+    hashes: &[String],
+    cache: &HashMap<String, Vec<Vec<u8>>>,
+) -> Option<Vec<String>> {
+    let mut index = Vec::new();
+    for (key, expected) in keys.iter().zip(hashes) {
+        let records = cache.get(key).map_or(&[][..], Vec::as_slice);
+        let ids = records.iter().find_map(|record| {
+            (crate::repo::compute_sha256_hex(record) == *expected)
+                .then(|| parse_pr_index(record).ok())
+                .flatten()
+        })?;
+        index.extend(ids);
+    }
+    index.sort_unstable();
+    index.dedup();
+    Some(index)
+}
+
+fn reconstruct_legacy_shards(
+    keys: &[String],
+    generation: Option<&str>,
+    cache: &HashMap<String, Vec<Vec<u8>>>,
+) -> Option<Vec<String>> {
+    let mut candidate_records = Vec::new();
+    for key in keys {
+        let records = cache.get(key).map_or(&[][..], Vec::as_slice);
+        if !records.iter().any(|record| parse_pr_index(record).is_ok()) {
+            return None;
+        }
+        if generation.is_none() {
+            candidate_records.extend(records.iter().cloned());
+        }
+    }
+    generation.map_or_else(
+        || match parse_pr_index_records(&candidate_records) {
+            Ok(index) => Some(index),
+            Err(error) => {
+                eprintln!("[pr] candidata shardada ilegível do índice de PRs: {error}");
+                None
+            }
+        },
+        |generation| {
+            let mut options = Vec::with_capacity(keys.len());
+            for key in keys {
+                let mut values: Vec<Vec<String>> = cache[key]
+                    .iter()
+                    .filter_map(|record| parse_pr_index(record).ok())
+                    .collect();
+                values.sort_unstable();
+                values.dedup();
+                options.push(values);
+            }
+            let index = reconstruct_versioned_index(&options, generation);
+            if index.is_none() {
+                eprintln!("[pr] ignorando índice shardado com geração divergente");
+            }
+            index
+        },
+    )
+}
+
+fn evaluate_index_candidates(
+    specs: Vec<(Vec<u8>, CandidateSpec)>,
+    shards: &IndexShardData,
+    mut inconclusive_roots: Vec<Vec<u8>>,
+) -> (Vec<Vec<String>>, Vec<Vec<u8>>) {
+    let mut candidates = Vec::new();
+    for (root, spec) in specs {
+        let (keys, index) = match spec {
+            CandidateSpec::Single(index) => {
+                candidates.push(index);
+                continue;
+            }
+            CandidateSpec::ContentShards { keys, hashes } => {
+                let index = reconstruct_content_shards(&keys, &hashes, &shards.records);
+                (keys, index)
+            }
+            CandidateSpec::Sharded { keys, generation } => {
+                let index =
+                    reconstruct_legacy_shards(&keys, generation.as_deref(), &shards.records);
+                (keys, index)
+            }
+        };
+        if let Some(index) = index {
+            candidates.push(index);
+        } else {
+            inconclusive_roots.push(root);
+            if keys.iter().all(|key| shards.absent.contains(key)) {
+                eprintln!("[pr] ignorando raiz shardada com shards ausentes dos pares consultados");
+            } else {
+                eprintln!("[pr] ignorando raiz shardada incompleta do índice de PRs");
+            }
+        }
+    }
+    (candidates, inconclusive_roots)
+}
+
 /// Lê as candidatas de índice utilizáveis. `for_write` torna fatal uma
 /// consulta inconclusiva ou uma expansão que omita raízes válidas pelo limite
 /// agregado. Raízes shardadas incompletas que couberam no orçamento são
@@ -2075,158 +2186,18 @@ async fn read_pr_index_candidates(
     }
 
     // Bound the aggregate before allocating the per-root shard keys.
-    let (specs, all_shard_keys, budget_exceeded_roots, recognized_root) =
-        plan_pr_index_candidates(key, &expanded_roots, MAX_INDEX_TOTAL_SHARD_KEYS)?;
+    let PrIndexPlan {
+        specs,
+        shard_keys: all_shard_keys,
+        budget_exceeded_roots,
+        recognized_root,
+    } = plan_pr_index_candidates(key, &expanded_roots, MAX_INDEX_TOTAL_SHARD_KEYS)?;
 
-    // Fase 2: busca EM LOTE de todos os shards, dividindo o mesmo deadline —
-    // o tempo total deixa de ser a soma das latências de cada lookup, então
-    // um índice grande não depende de cada consulta ser rápida.
-    let mut shard_cache: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
-    // Ausência nos pares consultados não prova expiração; usada apenas
-    // para diagnóstico, mantendo a raiz correspondente para recuperação.
-    let mut shard_absent: HashSet<String> = HashSet::new();
-    let mut last_shard_error: Option<String> = None;
-    if !all_shard_keys.is_empty() {
-        match node
-            .get_record_candidates_batch(&all_shard_keys, index_deadline)
-            .await
-        {
-            Ok(fetched) => {
-                for (shard_key, remote, local, proven_absent) in fetched {
-                    if proven_absent {
-                        shard_absent.insert(shard_key.clone());
-                    }
-                    let mut records = remote;
-                    if !remote_only {
-                        records.extend(local);
-                    }
-                    shard_cache.insert(shard_key, records);
-                }
-            }
-            Err(error) => {
-                eprintln!("[pr] falha ao ler shards do índice de PRs: {error}");
-                last_shard_error = Some(error.to_string());
-            }
-        }
-    }
-    // Fase 3: avalia cada candidata com o cache já preenchido.
-    let mut candidates: Vec<Vec<String>> = Vec::new();
-    // Raízes shardadas reconhecidas mas incompletas: descartadas da
-    // listagem, mas reportadas para que o chamador saiba que a página pode
-    // omitir PRs que só existiam nelas. Uma consulta de raiz inconclusiva
-    // também conta: raízes não observadas podem anunciar PRs.
-    let mut incomplete_roots =
-        usize::from(!lookup_complete) + rejected_roots + budget_exceeded_roots.len();
-    // Roots skipped by the aggregate budget remain referenced on publication.
-    let mut inconclusive_root = budget_exceeded_roots;
-    for (root, spec) in specs {
-        if let CandidateSpec::ContentShards { keys, hashes } = spec {
-            // Cada posição i exige uma réplica cujos BYTES hasheiam para
-            // hashes[i]: a chave já é o hash do conteúdo, então qualquer
-            // registro divergente no mesmo slot é simplesmente ignorado.
-            let mut index: Vec<String> = Vec::new();
-            let mut usable = true;
-            for (shard_key, expected) in keys.iter().zip(&hashes) {
-                let records = shard_cache.get(shard_key).map(Vec::as_slice).unwrap_or(&[]);
-                let shard = records.iter().find(|record| {
-                    crate::repo::compute_sha256_hex(record) == *expected
-                        && parse_pr_index(record).is_ok()
-                });
-                match shard.and_then(|record| parse_pr_index(record).ok()) {
-                    Some(ids) => index.extend(ids),
-                    None => {
-                        usable = false;
-                        break;
-                    }
-                }
-            }
-            if usable {
-                // A ordem das chaves na raiz define a concatenação; ordenar
-                // aqui blinda contra uma raiz que liste hashes fora de ordem.
-                index.sort_unstable();
-                index.dedup();
-                candidates.push(index);
-            } else {
-                // Preserve a referência mesmo quando todos os shards estão
-                // ausentes dos pares consultados.
-                inconclusive_root.push(root);
-                incomplete_roots += 1;
-                if keys.iter().all(|key| shard_absent.contains(key)) {
-                    eprintln!(
-                        "[pr] ignorando raiz shardada com shards ausentes dos pares consultados"
-                    );
-                } else {
-                    eprintln!("[pr] ignorando raiz shardada incompleta do índice de PRs");
-                }
-            }
-            continue;
-        }
-        let (shard_keys, generation) = match spec {
-            CandidateSpec::Single(index) => {
-                candidates.push(index);
-                continue;
-            }
-            CandidateSpec::Sharded { keys, generation } => (keys, generation),
-            CandidateSpec::ContentShards { .. } => unreachable!(),
-        };
-        let is_versioned = generation.is_some();
-        let mut candidate_records: Vec<Vec<u8>> = Vec::new();
-        let mut usable = true;
-        for shard_key in &shard_keys {
-            let records = shard_cache.get(shard_key).map(Vec::as_slice).unwrap_or(&[]);
-            // Todo shard anunciado precisa de ao menos uma réplica utilizável.
-            if !records.iter().any(|record| parse_pr_index(record).is_ok()) {
-                usable = false;
-                break;
-            }
-            if !is_versioned {
-                candidate_records.extend(records.iter().cloned());
-            }
-        }
-        if usable {
-            if let Some(generation) = &generation {
-                // Raiz versionada: cada shard pode ter réplicas conflitantes.
-                // Em vez de unir valores divergentes (o que quebraria a
-                // verificação), procura-se a combinação que reconstrói
-                // exatamente a geração anunciada.
-                let mut shard_options: Vec<Vec<Vec<String>>> = Vec::with_capacity(shard_keys.len());
-                for shard_key in &shard_keys {
-                    let mut options: Vec<Vec<String>> = shard_cache[shard_key]
-                        .iter()
-                        .filter_map(|record| parse_pr_index(record).ok())
-                        .collect();
-                    options.sort_unstable();
-                    options.dedup();
-                    shard_options.push(options);
-                }
-                match reconstruct_versioned_index(&shard_options, generation) {
-                    Some(candidate_index) => candidates.push(candidate_index),
-                    None => {
-                        eprintln!("[pr] ignorando índice shardado com geração divergente");
-                        usable = false;
-                    }
-                }
-            } else {
-                match parse_pr_index_records(&candidate_records) {
-                    Ok(candidate_index) => candidates.push(candidate_index),
-                    Err(error) => {
-                        eprintln!("[pr] candidata shardada ilegível do índice de PRs: {error}");
-                        usable = false;
-                    }
-                }
-            }
-        }
-        if !usable {
-            // A raiz permanece recuperável quando os shards voltarem.
-            inconclusive_root.push(root);
-            incomplete_roots += 1;
-            if shard_keys.iter().all(|key| shard_absent.contains(key)) {
-                eprintln!("[pr] ignorando raiz shardada com shards ausentes dos pares consultados");
-            } else {
-                eprintln!("[pr] ignorando raiz shardada incompleta do índice de PRs");
-            }
-        }
-    }
+    // Busca os shards em lote antes de avaliar cada raiz separadamente.
+    let shards = fetch_index_shards(node, &all_shard_keys, index_deadline, remote_only).await;
+    let (candidates, inconclusive_root) =
+        evaluate_index_candidates(specs, &shards, budget_exceeded_roots);
+    let incomplete_roots = usize::from(!lookup_complete) + rejected_roots + inconclusive_root.len();
     // Se TODAS as raízes retornadas são irreconhecíveis, falha explícita: sem
     // isso um índice corrompido seria lido como vazio e a próxima publicação
     // o sobrescreveria com apenas o novo PR.
@@ -2238,7 +2209,8 @@ async fn read_pr_index_candidates(
     // A listagem falha quando não há candidata completa. A escrita pode
     // prosseguir preservando as raízes incompletas no novo registro.
     if candidates.is_empty() && !inconclusive_root.is_empty() && !for_write {
-        let detail = last_shard_error
+        let detail = shards
+            .error
             .map(|error| format!("; última falha: {error}"))
             .unwrap_or_default();
         bail!(
@@ -2260,7 +2232,7 @@ fn reconstruct_versioned_index(
     generation: &str,
 ) -> Option<Vec<String>> {
     let n = shard_options.len();
-    if n == 0 || shard_options.iter().any(|options| options.is_empty()) {
+    if n == 0 || shard_options.iter().any(Vec::is_empty) {
         return None;
     }
     // Enumeração iterativa das combinações (pos[i] = opção escolhida no shard i).
@@ -3227,11 +3199,11 @@ mod tests {
         ];
         assert_eq!(
             parse_pr_index_records(&records).unwrap(),
-            vec![first.clone(), second.clone()]
+            vec![first, second]
         );
 
         // Nenhuma cópia utilizável → erro retido (nunca lista vazia implícita).
-        assert!(parse_pr_index_records(&[malformed.clone()]).is_err());
+        assert!(parse_pr_index_records(std::slice::from_ref(&malformed)).is_err());
         assert!(parse_pr_index_records(&[malformed, also_malformed]).is_err());
 
         // Nenhuma réplica → vazio, não erro.
@@ -3242,7 +3214,7 @@ mod tests {
     fn read_back_confirmation_skips_malformed_replicas_when_valid_copy_exists() {
         let first = "11".repeat(32);
         let second = "22".repeat(32);
-        let expected = vec![first.clone(), second.clone()];
+        let expected = vec![first.clone(), second];
         let malformed = b"not-json".to_vec();
 
         // Réplica completa saudável confirma mesmo com irmã corrompida (qualquer ordem).
@@ -3254,13 +3226,13 @@ mod tests {
         assert!(has_complete_pr_index_record(&[complete, malformed.clone()], &expected).unwrap());
 
         // Malformada + válida-incompleta → não completa, sem erro.
-        let incomplete = serde_json::to_vec(&vec![first.clone()]).unwrap();
+        let incomplete = serde_json::to_vec(&vec![first]).unwrap();
         assert!(
             !has_complete_pr_index_record(&[malformed.clone(), incomplete], &expected).unwrap()
         );
 
         // Nenhuma cópia utilizável → erro retido.
-        assert!(has_complete_pr_index_record(&[malformed.clone()], &expected).is_err());
+        assert!(has_complete_pr_index_record(std::slice::from_ref(&malformed), &expected).is_err());
         assert!(has_complete_pr_index_record(&[malformed, b"{}".to_vec()], &expected).is_err());
 
         // Nenhuma réplica → falso, não erro.
@@ -3280,10 +3252,10 @@ mod tests {
             .step_by(1000)
             .map(|i| format!("{i:064x}"))
             .collect();
-        assert!(has_complete_pr_index_record(&[record.clone()], &expected).unwrap());
+        assert!(has_complete_pr_index_record(std::slice::from_ref(&record), &expected).unwrap());
 
         // Um esperado ausente → falso.
-        let mut missing = expected.clone();
+        let mut missing = expected;
         missing.push("f".repeat(64));
         assert!(!has_complete_pr_index_record(&[record], &missing).unwrap());
     }
@@ -3556,7 +3528,7 @@ mod tests {
         )
         .unwrap();
         let proposed = crate::provenance::tests::signed(&fork, Some(base.compute_hash()), origin);
-        let pr = PullRequest::create(
+        PullRequest::create(
             &fork,
             &owner.onion_like_address,
             proposed.clone(),
@@ -3564,8 +3536,7 @@ mod tests {
             Some(base.compute_hash()),
             vec![base],
         )
-        .unwrap();
-        pr
+        .unwrap()
     }
 
     #[test]
@@ -3643,7 +3614,7 @@ mod tests {
                         for result in [
                             kad::GetRecordOk::FoundRecord(record),
                             kad::GetRecordOk::FinishedWithNoAdditionalRecord {
-                                cache_candidates: Default::default(),
+                                cache_candidates: std::collections::BTreeMap::new(),
                             },
                         ] {
                             event_tx
@@ -3701,8 +3672,12 @@ mod tests {
             .collect();
         let single = serde_json::to_vec(&vec!["11".repeat(32)]).unwrap();
         roots.push(single.clone());
-        let (specs, keys, skipped, recognized) =
-            plan_pr_index_candidates("index", &roots, MAX_INDEX_TOTAL_SHARD_KEYS).unwrap();
+        let PrIndexPlan {
+            specs,
+            shard_keys: keys,
+            budget_exceeded_roots: skipped,
+            recognized_root: recognized,
+        } = plan_pr_index_candidates("index", &roots, MAX_INDEX_TOTAL_SHARD_KEYS).unwrap();
         assert!(recognized);
         assert_eq!(keys.len(), MAX_INDEX_TOTAL_SHARD_KEYS);
         assert_eq!(
@@ -4242,11 +4217,10 @@ mod tests {
         // isolado a propagação falha, então a raiz ({"shards","gen"}) NÃO é
         // publicada — shards órfãos ficam gated pela raiz antiga/ausente.
         assert!(write_pr_index(&mut replica, &key, &updated).await.is_err());
-        assert!(read_pr_index_merged(&mut replica, &key)
-            .await
-            .unwrap()
-            .0
-            .is_empty());
+        assert_eq!(
+            read_pr_index_merged(&mut replica, &key).await.unwrap().0,
+            Vec::<String>::new()
+        );
 
         // Simula uma publicação bem-sucedida: grava a raiz content-addressed —
         // `put_record` armazena localmente mesmo com a propagação falhando.
@@ -4290,11 +4264,10 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("capacidade máxima"), "{error}");
         // Nada foi gravado: nem raiz nem shards.
-        assert!(read_pr_index_merged(&mut replica, &key)
-            .await
-            .unwrap()
-            .0
-            .is_empty());
+        assert_eq!(
+            read_pr_index_merged(&mut replica, &key).await.unwrap().0,
+            Vec::<String>::new()
+        );
     }
 
     #[tokio::test]
@@ -4494,15 +4467,18 @@ mod tests {
         reader.put_record(&key, value.clone()).await.unwrap();
 
         let fetched = reader
-            .get_record_candidates_batch(&[key.clone()], Instant::now() + Duration::from_secs(30))
+            .get_record_candidates_batch(
+                std::slice::from_ref(&key),
+                Instant::now() + Duration::from_secs(30),
+            )
             .await
             .unwrap();
         assert_eq!(fetched.len(), 1);
         let (fetched_key, remote, local, proven_absent) = &fetched[0];
         assert_eq!(fetched_key, &key);
         assert!(!proven_absent);
-        assert_eq!(remote.as_slice(), &[value.clone()]);
-        assert_eq!(local.as_slice(), &[value.clone()]);
+        assert_eq!(remote.as_slice(), std::slice::from_ref(&value));
+        assert_eq!(local.as_slice(), std::slice::from_ref(&value));
     }
 
     #[tokio::test]
