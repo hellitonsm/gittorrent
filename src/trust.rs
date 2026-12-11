@@ -21,18 +21,15 @@ pub struct HeadRecord {
 }
 
 impl HeadRecord {
-    fn payload(&self) -> Vec<u8> {
+    fn payload(&self) -> anyhow::Result<Vec<u8>> {
         let mut bytes = b"p2pgit head v2\0".to_vec();
-        bytes.extend(
-            serde_json::to_vec(&(
-                self.protocol_version,
-                &self.address,
-                self.sequence,
-                self.commit.compute_hash(),
-            ))
-            .expect("serializable HEAD"),
-        );
-        bytes
+        bytes.extend(serde_json::to_vec(&(
+            self.protocol_version,
+            &self.address,
+            self.sequence,
+            self.commit.compute_hash()?,
+        ))?);
+        Ok(bytes)
     }
     pub fn create(id: &RepoIdentity, commit: Commit, sequence: u64) -> anyhow::Result<Self> {
         let mut record = Self {
@@ -42,17 +39,20 @@ impl HeadRecord {
             commit,
             signature: String::new(),
         };
-        record.signature = id.sign_data(&record.payload())?;
+        record.signature = id.sign_data(&record.payload()?)?;
         ensure!(record.is_valid(), "HEAD assinado inválido");
         Ok(record)
     }
     pub fn is_valid(&self) -> bool {
+        let Ok(payload) = self.payload() else {
+            return false;
+        };
         self.protocol_version == 2
             && self.sequence > 0
             && self.commit.is_signature_valid()
             && provenance::address_key(&self.address).is_ok_and(|key| {
                 key == self.commit.author_pubkey
-                    && RepoIdentity::verify_signature(&key, &self.payload(), &self.signature)
+                    && RepoIdentity::verify_signature(&key, &payload, &self.signature)
             })
     }
 }
@@ -125,7 +125,7 @@ pub fn accept_head(
         ensure!(
             record.is_valid()
                 && record.address == address
-                && record.commit.compute_hash() == commit.compute_hash(),
+                && record.commit.compute_hash()? == commit.compute_hash()?,
             "Envelope de HEAD inválido"
         );
         record.sequence
@@ -141,7 +141,7 @@ pub fn accept_head(
             );
             if sequence > 0 && sequence == previous.sequence {
                 ensure!(
-                    previous.hash == commit.compute_hash(),
+                    previous.hash == commit.compute_hash()?,
                     "HEAD conflitante na mesma sequência"
                 );
             }
@@ -150,7 +150,7 @@ pub fn accept_head(
             address.to_string(),
             KnownHead {
                 sequence,
-                hash: commit.compute_hash(),
+                hash: commit.compute_hash()?,
             },
         );
         Ok(())
@@ -206,7 +206,7 @@ pub fn publication(path: &Path, id: &RepoIdentity, commit: &Commit) -> anyhow::R
         let sequence = if let Some(previous) = previous {
             ensure!(previous.is_valid(), "Registro local de publicação inválido");
             if previous.address == id.onion_like_address {
-                if previous.commit.compute_hash() == commit.compute_hash() {
+                if previous.commit.compute_hash()? == commit.compute_hash()? {
                     return Ok(previous);
                 }
                 previous
@@ -237,7 +237,7 @@ mod tests {
         let (owner, _, base, _) = fork_fixture();
         let second = signed(
             &owner,
-            Some(base.compute_hash()),
+            Some(base.compute_hash().unwrap()),
             base.origin.clone().unwrap(),
         );
         let first_record = HeadRecord::create(&owner, base.clone(), 1).unwrap();
@@ -288,7 +288,7 @@ mod tests {
         );
         let next = signed(
             &owner,
-            Some(base.compute_hash()),
+            Some(base.compute_hash().unwrap()),
             base.origin.clone().unwrap(),
         );
         assert_eq!(publication(&path, &owner, &next).unwrap().sequence, 2);

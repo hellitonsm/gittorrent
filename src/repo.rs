@@ -158,13 +158,22 @@ pub fn is_pr_id(value: &str) -> bool {
 }
 
 impl PullRequest {
-    fn payload(&self) -> Vec<u8> {
+    fn payload(&self) -> anyhow::Result<Vec<u8>> {
         let mut canonical = self.clone();
         canonical.signature.clear();
-        canonical.ancestry.sort_by_cached_key(Commit::compute_hash);
+        let mut ancestry_with_hashes = canonical
+            .ancestry
+            .into_iter()
+            .map(|commit| Ok((commit.compute_hash()?, commit)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        ancestry_with_hashes.sort_by(|left, right| left.0.cmp(&right.0));
+        canonical.ancestry = ancestry_with_hashes
+            .into_iter()
+            .map(|(_, commit)| commit)
+            .collect();
         let mut payload = b"p2pgit pull request v2\0".to_vec();
-        payload.extend(serde_json::to_vec(&canonical).expect("serializable PR"));
-        payload
+        payload.extend(serde_json::to_vec(&canonical)?);
+        Ok(payload)
     }
 
     pub fn create(
@@ -187,7 +196,7 @@ impl PullRequest {
             ancestry,
             signature: String::new(),
         };
-        pr.signature = identity.sign_data(&pr.payload())?;
+        pr.signature = identity.sign_data(&pr.payload()?)?;
         pr.validate()?;
         Ok(pr)
     }
@@ -224,14 +233,14 @@ impl PullRequest {
             "Autor do PR diverge do autor do commit"
         );
         anyhow::ensure!(
-            self.fork_head_hash == self.proposed_commit.compute_hash()
+            self.fork_head_hash == self.proposed_commit.compute_hash()?
                 && self.pr_id == self.fork_head_hash,
             "HEAD ou identificador do PR diverge do commit proposto"
         );
         anyhow::ensure!(
             RepoIdentity::verify_signature(
                 &self.fork_author_pubkey,
-                &self.payload(),
+                &self.payload()?,
                 &self.signature
             ),
             "Assinatura do PR inválida"
@@ -250,7 +259,7 @@ impl PullRequest {
         );
         // The target base must occur on the first-parent lineage of the fork.
         let mut current = &self.proposed_commit;
-        while current.compute_hash() != *base {
+        while current.compute_hash()? != *base {
             let parent = current
                 .parent_hash
                 .as_ref()
@@ -356,7 +365,7 @@ impl Commit {
             anyhow::bail!("Timestamp do commit está no futuro (skew > 5 min).");
         }
 
-        let payload_hash = commit.compute_hash();
+        let payload_hash = commit.compute_hash()?;
         commit.signature = identity.sign_data(payload_hash.as_bytes())?;
 
         Ok(commit)
@@ -367,7 +376,7 @@ impl Commit {
     /// Serializa o commit inteiro em JSON com os vetores ordenados, de modo
     /// que TODO campo (inclusive `mount_path`, `torrent_infohash`,
     /// `description`) seja coberto pelo hash — sem risco de campos esquecidos.
-    pub fn compute_hash(&self) -> String {
+    pub fn compute_hash(&self) -> anyhow::Result<String> {
         let mut canonical = self.clone();
         canonical.signature = String::new();
         canonical
@@ -375,22 +384,22 @@ impl Commit {
             .sort_by(|a, b| a.file_path.cmp(&b.file_path));
         canonical.linked_repos.sort_by(|a, b| a.name.cmp(&b.name));
 
-        let json = serde_json::to_vec(&canonical).expect("commit é sempre serializável");
-        hex::encode(Sha256::digest(&json))
+        let json = serde_json::to_vec(&canonical)?;
+        Ok(hex::encode(Sha256::digest(&json)))
     }
 
     pub fn parents(&self) -> impl Iterator<Item = &String> {
         self.parent_hash.iter().chain(self.merge_parents.iter())
     }
 
-    fn signing_payload(&self) -> Vec<u8> {
-        let hash = self.compute_hash();
+    fn signing_payload(&self) -> anyhow::Result<Vec<u8>> {
+        let hash = self.compute_hash()?;
         if self.origin.is_none() {
-            return hash.into_bytes();
+            return Ok(hash.into_bytes());
         }
         let mut payload = b"p2pgit commit v2\0".to_vec();
         payload.extend(hash.as_bytes());
-        payload
+        Ok(payload)
     }
 
     pub fn set_provenance(
@@ -407,7 +416,7 @@ impl Commit {
         );
         self.origin = Some(origin);
         self.merge_parents = merge_parents;
-        self.signature = id.sign_data(&self.signing_payload())?;
+        self.signature = id.sign_data(&self.signing_payload()?)?;
         anyhow::ensure!(self.is_signature_valid(), "Commit v2 inválido");
         Ok(())
     }
@@ -432,11 +441,10 @@ impl Commit {
                 return false;
             }
         }
-        RepoIdentity::verify_signature(
-            &self.author_pubkey,
-            &self.signing_payload(),
-            &self.signature,
-        )
+        let Ok(payload) = self.signing_payload() else {
+            return false;
+        };
+        RepoIdentity::verify_signature(&self.author_pubkey, &payload, &self.signature)
     }
 }
 
@@ -713,16 +721,16 @@ mod tests {
         .unwrap();
         let b = Commit::create_signed(&id, None, "m".into(), base_files(), binaries, deps, false)
             .unwrap();
-        assert_eq!(a.compute_hash(), b.compute_hash());
+        assert_eq!(a.compute_hash().unwrap(), b.compute_hash().unwrap());
 
         // O hash deve cobrir o metadata dos binários e deps.
         let mut c = a.clone();
         c.external_binaries[0].torrent_infohash = Some("bbbb".repeat(10));
-        assert_ne!(a.compute_hash(), c.compute_hash());
+        assert_ne!(a.compute_hash().unwrap(), c.compute_hash().unwrap());
 
         let mut d = a.clone();
         d.linked_repos[0].mount_path = "deps/other".into();
-        assert_ne!(a.compute_hash(), d.compute_hash());
+        assert_ne!(a.compute_hash().unwrap(), d.compute_hash().unwrap());
     }
 
     #[test]
@@ -741,7 +749,7 @@ mod tests {
         .unwrap();
         let mut commit = Commit::create_signed(
             &fork,
-            Some(base.compute_hash()),
+            Some(base.compute_hash().unwrap()),
             "patch".into(),
             base_files(),
             vec![],
@@ -753,18 +761,18 @@ mod tests {
             &fork,
             Some(crate::provenance::ForkSource {
                 address: owner.onion_like_address.clone(),
-                commit_hash: base.compute_hash(),
+                commit_hash: base.compute_hash().unwrap(),
             }),
         )
         .unwrap();
         commit.set_provenance(&fork, origin, vec![]).unwrap();
-        let head = commit.compute_hash();
+        let head = commit.compute_hash().unwrap();
         let pr = PullRequest::create(
             &fork,
             &owner.onion_like_address,
             commit.clone(),
             head.clone(),
-            Some(base.compute_hash()),
+            Some(base.compute_hash().unwrap()),
             vec![base],
         )
         .unwrap();
@@ -807,13 +815,13 @@ mod tests {
             &fork,
             &owner.onion_like_address,
             child.clone(),
-            child.compute_hash(),
-            Some(base.compute_hash()),
+            child.compute_hash().unwrap(),
+            Some(base.compute_hash().unwrap()),
             vec![base],
         )
         .unwrap();
         let reject = |mut modified: PullRequest| {
-            modified.signature = fork.sign_data(&modified.payload()).unwrap();
+            modified.signature = fork.sign_data(&modified.payload().unwrap()).unwrap();
             assert!(!modified.is_valid());
         };
         let mut bad = pr.clone();
@@ -821,7 +829,7 @@ mod tests {
         bad.pr_id = "aa".repeat(32);
         reject(bad);
         let mut bad = pr.clone();
-        bad.base_commit_hash = Some(child.compute_hash());
+        bad.base_commit_hash = Some(child.compute_hash().unwrap());
         reject(bad);
         let mut bad = pr.clone();
         bad.ancestry.clear();

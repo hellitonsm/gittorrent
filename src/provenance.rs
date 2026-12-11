@@ -45,12 +45,12 @@ pub struct RepositoryOrigin {
 }
 
 impl RepositoryOrigin {
-    fn payload(&self) -> Vec<u8> {
+    fn payload(&self) -> anyhow::Result<Vec<u8>> {
         let mut value = self.clone();
         value.signature.clear();
         let mut bytes = b"p2pgit repository origin v1\0".to_vec();
-        bytes.extend(serde_json::to_vec(&value).expect("serializable origin"));
-        bytes
+        bytes.extend(serde_json::to_vec(&value)?);
+        Ok(bytes)
     }
 
     pub fn create(id: &RepoIdentity, upstream: Option<ForkSource>) -> anyhow::Result<Self> {
@@ -65,12 +65,15 @@ impl RepositoryOrigin {
             upstream,
             signature: String::new(),
         };
-        origin.signature = id.sign_data(&origin.payload())?;
+        origin.signature = id.sign_data(&origin.payload()?)?;
         ensure!(origin.is_valid(), "Declaração de origem inválida");
         Ok(origin)
     }
 
     pub fn is_valid(&self) -> bool {
+        let Ok(payload) = self.payload() else {
+            return false;
+        };
         self.version == 1
             && address_key(&self.address).is_ok_and(|key| key == self.author_pubkey)
             && self.upstream.as_ref().is_none_or(|source| {
@@ -78,7 +81,7 @@ impl RepositoryOrigin {
                     && address_key(&source.address).is_ok()
                     && valid_hash(&source.commit_hash)
             })
-            && RepoIdentity::verify_signature(&self.author_pubkey, &self.payload(), &self.signature)
+            && RepoIdentity::verify_signature(&self.author_pubkey, &payload, &self.signature)
     }
 }
 
@@ -111,7 +114,7 @@ pub fn load_object(root: &cap_std::fs::Dir, hash: &str) -> anyhow::Result<Commit
         .with_context(|| format!("Histórico incompleto: commit {hash} ausente"))?;
     let commit: Commit = read_json(file, MAX_OBJECT_BYTES)?;
     ensure!(
-        commit.compute_hash() == hash,
+        commit.compute_hash()? == hash,
         "Hash do objeto diverge do nome: {hash}"
     );
     ensure!(
@@ -169,11 +172,11 @@ pub fn validate_graph<'a>(
             "Snapshot excede 512 KiB"
         );
         ensure!(
-            objects.insert(commit.compute_hash(), commit).is_none(),
+            objects.insert(commit.compute_hash()?, commit).is_none(),
             "Objeto duplicado na prova"
         );
     }
-    let mut pending = vec![(head.compute_hash(), false)];
+    let mut pending = vec![(head.compute_hash()?, false)];
     let mut visiting = BTreeSet::new();
     let mut done = BTreeSet::new();
     while let Some((hash, exit)) = pending.pop() {
@@ -271,7 +274,7 @@ pub fn ensure_origin(
                     address: RepoIdentity::derive_tor_address(
                         &ed25519_dalek::VerifyingKey::from_bytes(&bytes)?,
                     ),
-                    commit_hash: current.compute_hash(),
+                    commit_hash: current.compute_hash()?,
                 });
                 break;
             }
@@ -327,8 +330,11 @@ pub fn read_bundle(path: &Path) -> anyhow::Result<CommitBundle> {
                 .parent()
                 .is_some_and(|p| p.file_name().is_some_and(|n| n == ".p2pgit"))
             {
-                let root = worktree::open_existing_root(path.parent().unwrap().parent().unwrap())?
-                    .context("Origem ausente")?;
+                let metadata_dir = path.parent().context("diretório do metadado ausente")?;
+                let repo_dir = metadata_dir
+                    .parent()
+                    .context("raiz do repositório ausente")?;
+                let root = worktree::open_existing_root(repo_dir)?.context("Origem ausente")?;
                 load_graph(&root, &head)?
             } else {
                 Vec::new()
@@ -337,7 +343,16 @@ pub fn read_bundle(path: &Path) -> anyhow::Result<CommitBundle> {
         }
     };
     validate_graph(&bundle.head, &bundle.ancestry)?;
-    bundle.ancestry.sort_by_key(Commit::compute_hash);
+    let mut ancestry_with_hashes = bundle
+        .ancestry
+        .into_iter()
+        .map(|commit| Ok((commit.compute_hash()?, commit)))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    ancestry_with_hashes.sort_by(|left, right| left.0.cmp(&right.0));
+    bundle.ancestry = ancestry_with_hashes
+        .into_iter()
+        .map(|(_, commit)| commit)
+        .collect();
     Ok(bundle)
 }
 
@@ -370,7 +385,7 @@ pub fn transition_identity(root: &cap_std::fs::Dir, id: &RepoIdentity) -> anyhow
                     address: RepoIdentity::derive_tor_address(
                         &ed25519_dalek::VerifyingKey::from_bytes(&key)?,
                     ),
-                    commit_hash: head.compute_hash(),
+                    commit_hash: head.compute_hash()?,
                 })
             })
             .transpose()?;
@@ -417,11 +432,11 @@ pub mod tests {
             &fork,
             Some(ForkSource {
                 address: owner.onion_like_address.clone(),
-                commit_hash: base.compute_hash(),
+                commit_hash: base.compute_hash().unwrap(),
             }),
         )
         .unwrap();
-        let child = signed(&fork, Some(base.compute_hash()), origin);
+        let child = signed(&fork, Some(base.compute_hash().unwrap()), origin);
         (owner, fork, base, child)
     }
 
@@ -466,11 +481,11 @@ pub mod tests {
             &fork,
             Some(ForkSource {
                 address: RepoIdentity::generate(None).onion_like_address.clone(),
-                commit_hash: base.compute_hash(),
+                commit_hash: base.compute_hash().unwrap(),
             }),
         )
         .unwrap();
-        let forged_claim = signed(&fork, Some(base.compute_hash()), bogus);
+        let forged_claim = signed(&fork, Some(base.compute_hash().unwrap()), bogus);
         assert!(forged_claim.is_signature_valid());
         assert!(validate_graph(&forged_claim, &[base]).is_err());
     }
@@ -480,8 +495,8 @@ pub mod tests {
         let (_, fork, base, child) = fork_fixture();
         let mut origin = child.origin.clone().unwrap();
         origin.created_at += 1;
-        origin.signature = fork.sign_data(&origin.payload()).unwrap();
-        let next = signed(&fork, Some(child.compute_hash()), origin);
+        origin.signature = fork.sign_data(&origin.payload().unwrap()).unwrap();
+        let next = signed(&fork, Some(child.compute_hash().unwrap()), origin);
         assert!(validate_graph(&next, &[child, base]).is_err());
     }
 
@@ -523,7 +538,7 @@ pub mod tests {
             signature: "",
         };
         let expected = hex::encode(Sha256::digest(serde_json::to_vec(&old).unwrap()));
-        assert_eq!(commit.compute_hash(), expected);
+        assert_eq!(commit.compute_hash().unwrap(), expected);
         commit.signature = id.sign_data(expected.as_bytes()).unwrap();
         assert!(commit.is_signature_valid());
         let bytes = serde_json::to_vec(&commit).unwrap();
@@ -547,7 +562,7 @@ pub mod tests {
             false,
         )
         .unwrap();
-        let hash = legacy.compute_hash();
+        let hash = legacy.compute_hash().unwrap();
         crate::save_commit(&root, temporary.path(), &legacy).unwrap();
         let origin = ensure_origin(&root, &owner, Some(&legacy)).unwrap();
         let next = signed(&owner, Some(hash.clone()), origin);
@@ -558,10 +573,17 @@ pub mod tests {
         let transferred = load_origin(&root).unwrap().unwrap();
         assert_eq!(
             transferred.upstream.as_ref().unwrap().commit_hash,
-            next.compute_hash()
+            next.compute_hash().unwrap()
         );
-        let recovered = signed(&replacement, Some(next.compute_hash()), transferred);
+        let recovered = signed(
+            &replacement,
+            Some(next.compute_hash().unwrap()),
+            transferred,
+        );
         validate_graph(&recovered, &[next, legacy]).unwrap();
-        assert_eq!(load_object(&root, &hash).unwrap().compute_hash(), hash);
+        assert_eq!(
+            load_object(&root, &hash).unwrap().compute_hash().unwrap(),
+            hash
+        );
     }
 }

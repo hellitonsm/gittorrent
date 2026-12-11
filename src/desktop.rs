@@ -100,15 +100,20 @@ pub async fn fork_base(source: &str, out: &Path) -> anyhow::Result<ForkBase> {
 
 pub fn create_repository(out: &Path, base: Option<ForkBase>) -> anyhow::Result<()> {
     let (key, signer) = RepositoryKey::new_with_signer()?;
-    let source = base.as_ref().map(|base| crate::provenance::ForkSource {
-        address: base.address.clone(),
-        commit_hash: base.head.compute_hash(),
-    });
+    let source = base
+        .as_ref()
+        .map(|base| {
+            Ok::<_, anyhow::Error>(crate::provenance::ForkSource {
+                address: base.address.clone(),
+                commit_hash: base.head.compute_hash()?,
+            })
+        })
+        .transpose()?;
     let origin = crate::provenance::RepositoryOrigin::create(&signer, source)?;
     let initial = if let Some(base) = &base {
         let mut commit = Commit::create_signed(
             &signer,
-            Some(base.head.compute_hash()),
+            Some(base.head.compute_hash()?),
             format!("Fork de {}", base.address),
             base.head.files.clone(),
             base.head.external_binaries.clone(),
@@ -135,9 +140,9 @@ pub fn create_repository(out: &Path, base: Option<ForkBase>) -> anyhow::Result<(
     if let Some(base) = base {
         write_commit_files(&root, &base.head)?;
         for ancestor in base.ancestors {
-            crate::write_commit_record(&root, &ancestor, &ancestor.compute_hash())?;
+            crate::write_commit_record(&root, &ancestor, &ancestor.compute_hash()?)?;
         }
-        crate::write_commit_record(&root, &base.head, &base.head.compute_hash())?;
+        crate::write_commit_record(&root, &base.head, &base.head.compute_hash()?)?;
         if let Some(initial) = initial.as_ref() {
             save_commit(&root, out, initial)?;
         }

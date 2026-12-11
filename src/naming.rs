@@ -328,17 +328,17 @@ impl RegistryStore {
                 if existing.protocol_version == 0 || existing.recovery_pubkey_hex.is_none() {
                     return Ok(RegistryResult::LegacyRecord);
                 }
+                let recovery_pubkey = existing
+                    .recovery_pubkey_hex
+                    .as_deref()
+                    .context("chave de recuperação ausente no registro")?;
                 record.protocol_version = 2;
                 record.version = expected_version + 1;
                 record
                     .recovery_pubkey_hex
                     .clone_from(&existing.recovery_pubkey_hex);
                 if record.pubkey_hex == existing.pubkey_hex
-                    || record.pubkey_hex
-                        == existing
-                            .recovery_pubkey_hex
-                            .as_deref()
-                            .expect("recovery key was checked above")
+                    || record.pubkey_hex == recovery_pubkey
                     || record.target_address == existing.target_address
                 {
                     bail!(
@@ -355,7 +355,7 @@ impl RegistryStore {
                     "expected_version": expected_version,
                 });
                 verify_operation_signature(
-                    existing.recovery_pubkey_hex.as_deref().unwrap(),
+                    recovery_pubkey,
                     nonce,
                     "recover",
                     &proof,

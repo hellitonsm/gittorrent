@@ -299,7 +299,7 @@ where
         ServiceKind::Registry => {
             let listen = config
                 .listen
-                .unwrap_or_else(|| "127.0.0.1:7788".parse().unwrap());
+                .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 7788)));
             crate::naming::serve_with_shutdown(
                 listen,
                 &config.data_dir,

@@ -1205,7 +1205,7 @@ async fn fetch_objects(
         .ok_or_else(|| anyhow!("nenhum commit publicado sob {address}"))?;
     let (head, envelope) = crate::network::decode_head_record(&address, &head_bytes, policy)?;
     let mut chain = Vec::new();
-    let mut visited = HashSet::from([head.compute_hash()]);
+    let mut visited = HashSet::from([head.compute_hash()?]);
     let mut pending: Vec<String> = head.parents().cloned().collect();
     let mut total = head_bytes.len();
     while let Some(hash) = pending.pop() {
@@ -2823,11 +2823,11 @@ async fn seed_local_repo_with_identity(
             .unwrap_or_default();
         (head, ancestry, record, aliases)
     };
-    let head_hash = head.compute_hash();
+    let head_hash = head.compute_hash()?;
     let mut seeded = 0;
     // Publish authenticated objects first and mutable authority last.
     for commit in std::iter::once(&head).chain(&ancestry) {
-        let hash = commit.compute_hash();
+        let hash = commit.compute_hash()?;
         let bytes = serde_json::to_vec(commit)?;
         validate_object_record(&hash, &bytes, GuardPolicy::AllowAllAfterWarning)?;
         node.put_record(&object_record_key(&hash), bytes.clone())
@@ -2868,7 +2868,9 @@ async fn seed_local_repo_with_identity(
 fn local_head_hash_for_publication() -> anyhow::Result<Option<String>> {
     let root = crate::worktree::open_root(std::path::Path::new("."))?;
     let _reader_lock = crate::recover_for_readers(&root, std::path::Path::new("."))?;
-    Ok(crate::provenance::local_head(&root)?.map(|head| head.compute_hash()))
+    crate::provenance::local_head(&root)?
+        .map(|head| head.compute_hash())
+        .transpose()
 }
 
 fn load_local_identity(path: &std::path::Path) -> anyhow::Result<Option<RepoIdentity>> {
@@ -3523,17 +3525,18 @@ mod tests {
             &fork,
             Some(crate::provenance::ForkSource {
                 address: owner.onion_like_address.clone(),
-                commit_hash: base.compute_hash(),
+                commit_hash: base.compute_hash().unwrap(),
             }),
         )
         .unwrap();
-        let proposed = crate::provenance::tests::signed(&fork, Some(base.compute_hash()), origin);
+        let proposed =
+            crate::provenance::tests::signed(&fork, Some(base.compute_hash().unwrap()), origin);
         PullRequest::create(
             &fork,
             &owner.onion_like_address,
             proposed.clone(),
-            proposed.compute_hash(),
-            Some(base.compute_hash()),
+            proposed.compute_hash().unwrap(),
+            Some(base.compute_hash().unwrap()),
             vec![base],
         )
         .unwrap()
@@ -5321,14 +5324,14 @@ mod tests {
         let (owner, _, base, fork) = crate::provenance::tests::fork_fixture();
         let mut merged = crate::provenance::tests::signed(
             &owner,
-            Some(base.compute_hash()),
+            Some(base.compute_hash().unwrap()),
             base.origin.clone().unwrap(),
         );
         merged
             .set_provenance(
                 &owner,
                 base.origin.clone().unwrap(),
-                vec![fork.compute_hash()],
+                vec![fork.compute_hash().unwrap()],
             )
             .unwrap();
         let mut consumer = P2pNode::new(vec![], vec![]).await.unwrap();
@@ -5338,7 +5341,7 @@ mod tests {
         for commit in [&base, &fork, &merged] {
             publisher
                 .put_record(
-                    &object_record_key(&commit.compute_hash()),
+                    &object_record_key(&commit.compute_hash().unwrap()),
                     serde_json::to_vec(commit).unwrap(),
                 )
                 .await
@@ -5360,7 +5363,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(fetched.head.compute_hash(), merged.compute_hash());
+        assert_eq!(
+            fetched.head.compute_hash().unwrap(),
+            merged.compute_hash().unwrap()
+        );
         assert_eq!(fetched.chain.len(), 2);
         assert!(fetched
             .chain

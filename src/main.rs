@@ -1245,7 +1245,7 @@ fn read_manifest_text_file<R: Read>(file: R, limit: usize) -> anyhow::Result<Str
 /// P0 #2: objeto assinado + `HEAD` numa única transação atômica; objeto
 /// escrito antes de `HEAD`; `HEAD` última operação; rollback total + recovery.
 fn save_commit(root: &Dir, root_path: &Path, commit: &Commit) -> anyhow::Result<String> {
-    let hash = commit.compute_hash();
+    let hash = commit.compute_hash()?;
     let record_path = commit_record_path(&hash);
     let record_bytes = serde_json::to_vec_pretty(commit)?;
     let ops = vec![
@@ -1321,7 +1321,7 @@ fn write_clone(root: &Dir, out_path: &Path, commit: &Commit) -> anyhow::Result<(
         out_path.display(),
         commit.files.len()
     );
-    info!("Commit clonado: {}", commit.compute_hash());
+    info!("Commit clonado: {}", commit.compute_hash()?);
     Ok(())
 }
 
@@ -1334,7 +1334,7 @@ fn fork_point(head: &Commit, ancestry: &[Commit], target_pubkey: &str) -> anyhow
     let mut current = head;
     loop {
         if current.author_pubkey == target_pubkey {
-            return Ok(current.compute_hash());
+            return current.compute_hash();
         }
         let parent = current
             .parent_hash
@@ -1614,7 +1614,7 @@ fn mount_resolved_dependency(
     let mount_lock = worktree::lock_repository(&mount)?;
     transaction::recover_pending(&mount, &root_path.join(&dep.mount_path))?;
     network::validate_existing_binaries(commit, Some(&mount))?;
-    let hash = commit.compute_hash();
+    let hash = commit.compute_hash()?;
     worktree::preflight_file(&mount, Path::new(HEAD_FILE))?;
     worktree::preflight_file(&mount, &commit_record_path(&hash))?;
     write_commit_files(&mount, commit)?;
@@ -1812,7 +1812,7 @@ async fn mount_cloned_dependencies(
     } else {
         bootstrap.to_vec()
     };
-    let mut ancestors = HashSet::from([head.compute_hash()]);
+    let mut ancestors = HashSet::from([head.compute_hash()?]);
     let mut resolved: Vec<serde_json::Value> = Vec::new();
     let mut context = MountContext {
         ancestors: &mut ancestors,
@@ -1889,10 +1889,15 @@ async fn service_shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
-        let mut terminate = signal(SignalKind::terminate()).expect("registrando SIGTERM");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {},
-            _ = terminate.recv() => {},
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = terminate.recv() => {},
+            },
+            Err(error) => {
+                tracing::warn!(%error, "não foi possível registrar SIGTERM; aguardando Ctrl-C");
+                let _ = tokio::signal::ctrl_c().await;
+            }
         }
     }
     #[cfg(windows)]
@@ -2353,7 +2358,7 @@ async fn main() -> anyhow::Result<()> {
 
             let mut commit = Commit::create_signed(
                 &id,
-                previous.as_ref().map(Commit::compute_hash),
+                previous.as_ref().map(Commit::compute_hash).transpose()?,
                 message,
                 files,
                 binaries,
@@ -2382,7 +2387,7 @@ async fn main() -> anyhow::Result<()> {
             let head = provenance::local_head(&root)?.context("Sem commits")?;
             let ancestry = provenance::load_graph(&root, &head)?;
             let graph = provenance::validate_graph(&head, &ancestry)?;
-            let mut pending = vec![head.compute_hash()];
+            let mut pending = vec![head.compute_hash()?];
             let mut visited = HashSet::new();
             while let Some(hash) = pending.pop() {
                 if !visited.insert(hash.clone()) {
@@ -2410,7 +2415,7 @@ async fn main() -> anyhow::Result<()> {
                 None => require_head()?,
             };
             let commit = load_commit(&prefix)?;
-            info!("Hash     : {}", commit.compute_hash());
+            info!("Hash     : {}", commit.compute_hash()?);
             info!("Autor    : {}", commit.author_pubkey);
             info!("Timestamp: {}", commit.timestamp);
             info!("Mensagem : {}", commit.message);
@@ -2449,7 +2454,7 @@ async fn main() -> anyhow::Result<()> {
             // rastreados ANTES de substituir/remover qualquer arquivo.
             checkout_safety(&root, current.as_ref(), &commit)?;
 
-            let full = commit.compute_hash();
+            let full = commit.compute_hash()?;
             let binary_manifest = serde_json::to_string_pretty(&commit.external_binaries)?;
             let deps_manifest = serde_json::to_string_pretty(&commit.linked_repos)?;
 
@@ -2544,7 +2549,7 @@ async fn main() -> anyhow::Result<()> {
                     )?;
                 }
                 for ancestor in &chain {
-                    write_commit_record(&root, ancestor, &ancestor.compute_hash())?;
+                    write_commit_record(&root, ancestor, &ancestor.compute_hash()?)?;
                 }
                 worktree::write_file(
                     &root,
@@ -2613,7 +2618,7 @@ async fn main() -> anyhow::Result<()> {
                         // Lock antes da recuperação (mesmo motivo do caminho local).
                         let _destination_lock = worktree::lock_repository(&root)?;
                         transaction::recover_pending(&root, out_path)?;
-                        let head_hash = fetched.head.compute_hash();
+                        let head_hash = fetched.head.compute_hash()?;
                         worktree::preflight_file(&root, Path::new(HEAD_FILE))?;
                         worktree::preflight_file(&root, &commit_record_path(&head_hash))?;
                         if depth > 0 {
@@ -2622,12 +2627,12 @@ async fn main() -> anyhow::Result<()> {
                         for commit in &fetched.chain {
                             worktree::preflight_file(
                                 &root,
-                                &commit_record_path(&commit.compute_hash()),
+                                &commit_record_path(&commit.compute_hash()?),
                             )?;
                         }
                         write_clone(&root, out_path, &fetched.head)?;
                         for commit in fetched.chain.iter().rev() {
-                            write_commit_record(&root, commit, &commit.compute_hash())?;
+                            write_commit_record(&root, commit, &commit.compute_hash()?)?;
                         }
                         save_commit(&root, out_path, &fetched.head)?;
                         info!(
@@ -2666,7 +2671,7 @@ async fn main() -> anyhow::Result<()> {
             // senão o recovery poderia desfazer os arquivos recém-clonados.
             transaction::recover_pending(&root, out_path)?;
             for ancestor in &bundle.ancestry {
-                write_commit_record(&root, ancestor, &ancestor.compute_hash())?;
+                write_commit_record(&root, ancestor, &ancestor.compute_hash()?)?;
             }
             write_clone(&root, out_path, &bundle.head)?;
             save_commit(&root, out_path, &bundle.head)?;
@@ -2804,7 +2809,7 @@ async fn main() -> anyhow::Result<()> {
                 current.author_pubkey == id.public_key_hex,
                 "HEAD de destino não pertence ao mantenedor"
             );
-            let head_hash = current.compute_hash();
+            let head_hash = current.compute_hash()?;
             let up_to_date = Some(&head_hash) == pr.base_commit_hash.as_ref();
             if !up_to_date {
                 warn!(
@@ -2820,7 +2825,7 @@ async fn main() -> anyhow::Result<()> {
                 !provenance::contains_ancestor(
                     &current,
                     &ours,
-                    &pr.proposed_commit.compute_hash()
+                    &pr.proposed_commit.compute_hash()?
                 )?,
                 "Este PR já foi integrado"
             );
@@ -2852,7 +2857,7 @@ async fn main() -> anyhow::Result<()> {
             let origin = provenance::ensure_origin(&root, &id, Some(&current))?;
             let mut merged_commit = Commit::create_signed(
                 &id,
-                Some(current.compute_hash()),
+                Some(current.compute_hash()?),
                 format!(
                     "Merge PR de {}: {}",
                     pr.fork_author_pubkey, pr.proposed_commit.message
@@ -2862,22 +2867,22 @@ async fn main() -> anyhow::Result<()> {
                 deps,
                 false,
             )?;
-            merged_commit.set_provenance(&id, origin, vec![pr.proposed_commit.compute_hash()])?;
+            merged_commit.set_provenance(&id, origin, vec![pr.proposed_commit.compute_hash()?])?;
             let objects: BTreeMap<String, Commit> = ours
                 .into_iter()
                 .chain(pr.ancestry.iter().cloned())
                 .chain([current.clone(), pr.proposed_commit.clone()])
-                .map(|c| (c.compute_hash(), c))
-                .collect();
+                .map(|c| Ok((c.compute_hash()?, c)))
+                .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
             let ancestry: Vec<_> = objects.values().cloned().collect();
             provenance::validate_graph(&merged_commit, &ancestry)?;
 
             worktree::validate_commit_paths(&merged_commit)?;
             let root = worktree::open_root(Path::new("."))?;
             worktree::preflight_file(&root, Path::new(HEAD_FILE))?;
-            worktree::preflight_file(&root, &commit_record_path(&merged_commit.compute_hash()))?;
+            worktree::preflight_file(&root, &commit_record_path(&merged_commit.compute_hash()?))?;
             worktree::preflight_commit(&root, &merged_commit)?;
-            let hash = merged_commit.compute_hash();
+            let hash = merged_commit.compute_hash()?;
             let record = serde_json::to_vec_pretty(&merged_commit)?;
             // Refuse to discard uncommitted tracked contents or manifest edits.
             for (path, content) in &current.files {
@@ -3157,7 +3162,7 @@ async fn main() -> anyhow::Result<()> {
                 println!(
                     "{}",
                     serde_json::json!({"address": id.onion_like_address,
-                    "head": head.as_ref().map(Commit::compute_hash), "upstream": upstream,
+                    "head": head.as_ref().map(Commit::compute_hash).transpose()?, "upstream": upstream,
                     "origin_verified": origin.is_some()})
                 );
                 return Ok(());
@@ -3229,7 +3234,7 @@ async fn main() -> anyhow::Result<()> {
                 for commit in std::iter::once(&bundle.head).chain(&bundle.ancestry) {
                     network::validate_commit_content(commit, policy)?;
                 }
-                info!("Commit VÁLIDO: {}", bundle.head.compute_hash());
+                info!("Commit VÁLIDO: {}", bundle.head.compute_hash()?);
                 info!("Autor: {}", bundle.head.author_pubkey);
                 if chain || path.is_dir() {
                     info!(
@@ -3539,7 +3544,7 @@ async fn main() -> anyhow::Result<()> {
                         };
                         let fetched =
                             p2p::fetch_commit(&target_address, &boot, &relays, policy).await?;
-                        let head_hash = fetched.head.compute_hash();
+                        let head_hash = fetched.head.compute_hash()?;
                         info!(
                             "HEAD atual de {} resolvido: {}",
                             target_address,
@@ -3694,7 +3699,7 @@ mod tests {
             LinkedRepository {
                 name: name.into(),
                 target_address_or_alias: id.onion_like_address.clone(),
-                pinned_commit_hash: commit.compute_hash(),
+                pinned_commit_hash: commit.compute_hash().expect("test helper commit hash"),
                 mount_path: mount.into(),
             }
         }
@@ -3719,7 +3724,7 @@ mod tests {
                 .put_record(
                     &network::commit_record_key(
                         &identity.onion_like_address,
-                        Some(&commit.compute_hash()),
+                        Some(&commit.compute_hash()?),
                     ),
                     serde_json::to_vec(commit)?,
                 )
@@ -3748,7 +3753,7 @@ mod tests {
                 depth,
             )
             .await?;
-            assert_dependency_mount(directory, depth, &leaf.compute_hash())?;
+            assert_dependency_mount(directory, depth, &leaf.compute_hash()?)?;
         }
         Ok(())
     }

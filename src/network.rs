@@ -39,7 +39,7 @@ pub fn validate_object_record(
     );
     let commit: Commit = serde_json::from_slice(value)?;
     anyhow::ensure!(
-        commit.compute_hash() == hash,
+        commit.compute_hash()? == hash,
         "Objeto não corresponde ao hash solicitado"
     );
     validate_commit_content(&commit, policy)?;
@@ -492,7 +492,7 @@ pub fn validate_commit_record(
 
     // Chave com hash fixado: o commit deve corresponder exatamente.
     if let Some(h) = expected_hash {
-        if commit.compute_hash() != h {
+        if commit.compute_hash()? != h {
             anyhow::bail!("Commit na chave '{key}' não corresponde ao hash fixado na chave.");
         }
     }
@@ -615,7 +615,7 @@ mod tests {
     #[test]
     fn object_namespace_authenticates_cross_identity_history_without_weakening_head() {
         let (_, fork, base, child) = crate::provenance::tests::fork_fixture();
-        let hash = base.compute_hash();
+        let hash = base.compute_hash().unwrap();
         let bytes = serde_json::to_vec(&base).unwrap();
         assert!(validate_object_record(&hash, &bytes, GuardPolicy::DenyAll).is_ok());
         assert!(validate_object_record(&"aa".repeat(32), &bytes, GuardPolicy::DenyAll).is_err());
@@ -672,10 +672,10 @@ mod tests {
         // HEAD sob o endereço.
         let key = commit_record_key(&id.onion_like_address, None);
         let ok = validate_commit_record(&key, &value, GuardPolicy::DenyAll).unwrap();
-        assert_eq!(ok.compute_hash(), commit.compute_hash());
+        assert_eq!(ok.compute_hash().unwrap(), commit.compute_hash().unwrap());
 
         // Commit histórico fixado na chave.
-        let h = commit.compute_hash();
+        let h = commit.compute_hash().unwrap();
         let key = commit_record_key(&id.onion_like_address, Some(&h));
         assert!(validate_commit_record(&key, &value, GuardPolicy::DenyAll).is_ok());
 
