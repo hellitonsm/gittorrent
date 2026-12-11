@@ -1,4 +1,5 @@
 import type { Commit, Repository, State } from "./types";
+import { PRIVATE_MEDIA } from "../secret";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
 const dialog = document.querySelector<HTMLDialogElement>("#dialog")!;
@@ -8,6 +9,10 @@ let filter = "all", query = "", busy = false, menuOpen = false;
 let history: { id: string; commits: Commit[]; truncated: boolean } | null = null;
 let historyRequest = 0;
 let toastTimer: ReturnType<typeof setTimeout>;
+let dialogRecovery: Uint8Array | undefined;
+let pageGeneration = 0;
+const secretEncoder = new TextEncoder();
+const wordDecoder = new TextDecoder();
 const e = (value: unknown) => String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 const short = (s?: string | null) => s ? s.slice(0, 9) : "Sem commit";
 const count = (repo: Repository) => Object.keys(repo.latest?.files ?? {}).length;
@@ -60,12 +65,26 @@ function toast(message: string, error = false) {
 }
 
 async function api<T = Record<string, unknown>>(path: string, body?: object): Promise<T> {
-  const response = await fetch(path, body === undefined ? { cache: "no-store" } : {
-    method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": state.csrf }, body: JSON.stringify(body),
-  });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || "Não foi possível concluir a operação.");
-  return data;
+  const payload = body === undefined ? undefined : new TextEncoder().encode(JSON.stringify(body));
+  try {
+    const response = await fetch(path, payload === undefined ? { cache: "no-store" } : {
+      method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": state.csrf }, body: payload,
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Não foi possível concluir a operação.");
+    return data;
+  } finally { payload?.fill(0); }
+}
+
+async function privatePost(path: string, payload = new Uint8Array()) {
+  try {
+    const response = await fetch(path, {
+      method: "POST", cache: "no-store", redirect: "error",
+      headers: { "Content-Type": PRIVATE_MEDIA, "X-CSRF-Token": state.csrf }, body: payload,
+    });
+    if (!response.ok) throw new Error((await response.json()).error || "Não foi possível concluir a operação.");
+    return response;
+  } finally { payload.fill(0); }
 }
 
 async function refresh(renderPage = true) {
@@ -197,16 +216,42 @@ function aboutPage(repo: Repository) {
   return `<div class="section-heading"><div><h2>Informações do projeto</h2><p>Identidade, origem e armazenamento local.</p></div>${button("verify", "Verificar cadeia", "shield")}</div><section class="info-panel">${[["Pasta local", repo.path], ["Endereço P2P", repo.status?.address], ["HEAD", repo.status?.head || "Sem commits"], ["Origem do fork", repo.status?.upstream || "Projeto original"], ["Declaração de origem", repo.status?.origin_verified ? "Presente e assinada" : "Não disponível (formato legado)"]].map(([k, v]) => `<div class="info-row"><strong>${k}</strong><code>${e(v)}</code></div>`).join("")}</section><div class="forget-row"><p>Remova o projeto da lista deste workspace. Os arquivos permanecem na pasta local.</p>${button("forget", "Remover da lista")}</div>`;
 }
 
-function openDialog(title: string, content: string, submit?: (data: FormData) => Promise<void>, submitLabel = "Continuar") {
+function setDialogRecovery(next?: Uint8Array) {
+  if (dialogRecovery !== next) dialogRecovery?.fill(0);
+  dialogRecovery = next;
+}
+
+type SecretFields = Partial<Record<"password" | "confirm" | "mnemonic", Uint8Array<ArrayBuffer>>>;
+
+function openDialog(title: string, content: string, submit?: (data: FormData, secrets: SecretFields) => Promise<void>,
+  submitLabel = "Continuar", recovery?: Uint8Array) {
+  setDialogRecovery(recovery);
   dialog.innerHTML = `<form><div class="dialog-heading"><h2 id="dialog-title">${title}</h2><button type="button" data-action="close" class="icon-button" aria-label="Fechar">${icon("close")}</button></div><div class="dialog-content">${content}<p class="form-error" role="alert" hidden></p></div><div class="dialog-footer">${button("close", "Cancelar")}${submit ? `<button class="button primary" type="submit">${submitLabel}</button>` : ""}</div></form>`;
-  dialog.querySelector("form")!.onsubmit = event => { event.preventDefault(); if (submit) { const data = new FormData(event.currentTarget as HTMLFormElement); void work(() => submit(data)); } };
+  dialog.querySelector("form")!.onsubmit = event => {
+    event.preventDefault();
+    if (!submit || busy) return;
+    const form = event.currentTarget as HTMLFormElement;
+    const secrets: SecretFields = {};
+    for (const name of ["password", "confirm", "mnemonic"] as const) {
+      const field = form.elements.namedItem(name) as HTMLInputElement | HTMLTextAreaElement | null;
+      if (!field) continue;
+      secrets[name] = secretEncoder.encode(field.value);
+      field.value = "";
+    }
+    void work(async () => {
+      try { await submit(new FormData(form), secrets); }
+      finally { for (const bytes of Object.values(secrets)) bytes.fill(0); }
+    });
+  };
   if (!dialog.open) dialog.showModal();
 }
 const field = (name: string, label: string, placeholder = "", value = "", type = "text", required = true) => `<label class="field">${label}<input name="${name}" type="${type}" placeholder="${e(placeholder)}" value="${e(value)}" ${required ? "required" : ""} ${type === "password" ? 'autocomplete="new-password" maxlength="1024"' : ""}></label>`;
 const value = (data: FormData, name: string) => String(data.get(name) ?? "");
 const ensureIdentity = () => { if (state.profile?.unlocked) return true; identityDialog(); return false; };
-const closeDialog = () => dialog.close();
-dialog.addEventListener("close", () => { dialog.innerHTML = ""; });
+const clearDialog = () => { setDialogRecovery(); dialog.replaceChildren(); };
+const closeDialog = () => { clearDialog(); dialog.close(); };
+dialog.addEventListener("close", () => { if (!dialog.open) clearDialog(); });
+window.addEventListener("pagehide", () => { pageGeneration++; closeDialog(); });
 dialog.addEventListener("cancel", event => { if (busy) event.preventDefault(); });
 
 function identityDialog() {
@@ -215,25 +260,48 @@ function identityDialog() {
   if (!profile.exists) {
     openDialog("Seu código começa com sua identidade", `<div class="dialog-hero">${icon("shield")}<p>Uma chave principal cria as identidades que assinam seus projetos, commits e pull requests.</p></div><div class="setup-options">${button("generate", "Gerar identidade e 24 palavras", "key", "primary full-width")}${button("restore", "Já tenho palavras de recuperação", "refresh", "full-width")}</div><p class="small-note">A chave só será salva depois de você guardar as palavras e escolher a proteção local.</p>`);
   } else if (!profile.unlocked) {
-    openDialog("Desbloquear identidade", `<p>Informe a senha da sua chave principal. Ela permanece apenas na memória da sessão do servidor.</p>${field("password", "Senha", "Senha da identidade", "", "password")}`, async data => {
-      await api("/api/profile/unlock", { password: value(data, "password") }); closeDialog(); await refresh(); toast("Identidade desbloqueada.");
+    openDialog("Desbloquear identidade", `<p>Informe a senha da sua chave principal. Ela permanece apenas na memória da sessão do servidor.</p>${field("password", "Senha", "Senha da identidade", "", "password")}`, async (_, secrets) => {
+      await privatePost("/api/profile/unlock", secrets.password!); closeDialog(); await refresh(); toast("Identidade desbloqueada.");
     }, "Desbloquear");
   } else {
     openDialog("Sua identidade local", `<div class="identity-summary">${icon("shield")}<div><strong>Identidade disponível</strong><p>${profile.encrypted ? "Chave protegida com AES-256-GCM." : "Chave protegida pelas permissões do sistema."}</p></div></div><p class="path-text">${e(profile.path)}</p><div class="setup-options">${button("recovery", "Mostrar palavras de recuperação", "key", "full-width")}${button("backup", "Salvar backup da chave", "folder", "full-width")}${profile.encrypted ? button("lock", "Bloquear identidade", "shield", "full-width") : ""}</div><p class="small-note">Preserve também a pasta .p2pgit de cada projeto para recuperar seus endereços.</p>`);
   }
 }
 
-function recoveryWords(words: string, setup: boolean) {
-  openDialog(setup ? "Guarde suas palavras de recuperação" : "Palavras de recuperação", `<p>Estas 24 palavras recuperam sua chave principal. Anote-as na ordem e guarde em um local privado, offline.</p><div class="word-grid">${words.split(" ").map((word, i) => `<span><small>${i + 1}</small>${e(word)}</span>`).join("")}</div>${setup ? '<label class="checkbox"><input name="saved" type="checkbox" required>Guardei minhas 24 palavras em um local seguro.</label>' : '<p class="small-note">Feche esta janela para retirar as palavras da tela.</p>'}`, setup ? async () => protectionDialog(words) : undefined, "Escolher proteção");
+async function showRecovery(path: string, setup: boolean, input?: Uint8Array<ArrayBuffer>) {
+  const generation = pageGeneration;
+  const words = new Uint8Array(await (await privatePost(path, input)).arrayBuffer());
+  try {
+    if (generation !== pageGeneration) return;
+    openDialog(setup ? "Guarde suas palavras de recuperação" : "Palavras de recuperação", `<p>Estas 24 palavras recuperam sua chave principal. Anote-as na ordem e guarde em um local privado, offline.</p><div class="word-grid"></div>${setup ? '<label class="checkbox"><input name="saved" type="checkbox" required>Guardei minhas 24 palavras em um local seguro.</label>' : '<p class="small-note">Feche esta janela para retirar as palavras da tela.</p>'}`, setup ? async () => protectionDialog(words) : undefined, "Escolher proteção", setup ? words : undefined);
+    const grid = dialog.querySelector(".word-grid")!;
+    for (let start = 0, number = 1; start < words.length; number++) {
+      const separator = words.indexOf(32, start);
+      const end = separator < 0 ? words.length : separator;
+      const item = document.createElement("span");
+      const index = document.createElement("small");
+      index.textContent = String(number);
+      item.append(index, wordDecoder.decode(words.subarray(start, end)));
+      grid.append(item);
+      start = end + 1;
+    }
+  } finally { if (dialogRecovery !== words) words.fill(0); }
 }
 
-function protectionDialog(words: string) {
-  openDialog("Proteja sua identidade", `<p>Escolha uma senha para criptografar a chave nesta máquina. Deixe os dois campos vazios para usar apenas as permissões do sistema.</p>${field("password", "Senha (opcional)", "Escolha uma senha", "", "password", false)}${field("confirm", "Repita a senha", "Confirme a senha", "", "password", false)}<p class="small-note">A senha local é independente das 24 palavras de recuperação.</p>`, async data => {
-    const password = value(data, "password");
-    if (password !== value(data, "confirm")) throw new Error("As senhas não coincidem.");
-    await api("/api/profile/restore", { mnemonic: words, password });
+function protectionDialog(words: Uint8Array) {
+  openDialog("Proteja sua identidade", `<p>Escolha uma senha para criptografar a chave nesta máquina.</p>${field("password", "Senha", "Escolha uma senha", "", "password")}${field("confirm", "Repita a senha", "Confirme a senha", "", "password")}<p class="small-note">A senha local é independente das 24 palavras de recuperação.</p>`, async (_, secrets) => {
+    const { password, confirm } = secrets;
+    if (!password?.length || password.length > 4096) throw new Error("Informe uma senha para proteger a chave.");
+    if (password.length !== confirm?.length || !password.every((byte, i) => byte === confirm[i])) throw new Error("As senhas não coincidem.");
+    confirm.fill(0);
+    const payload = new Uint8Array(2 + password.length + words.length);
+    new DataView(payload.buffer).setUint16(0, password.length);
+    payload.set(password, 2);
+    payload.set(words, 2 + password.length);
+    password.fill(0);
+    await privatePost("/api/profile/restore", payload);
     closeDialog(); await refresh(); toast("Identidade criada. Você já pode criar seu primeiro projeto.");
-  }, "Salvar identidade");
+  }, "Salvar identidade", words);
 }
 
 function repositoryDialog(fork = false) {
@@ -266,11 +334,11 @@ async function action(name: string) {
   else if (name === "open") openDialog("Abrir repositório local", `<p>Informe o caminho de uma pasta GitTorrent existente no computador que executa o Bun.</p>${field("path", "Caminho da pasta", "/caminho/do/projeto")}`, async data => {
     const repo = await api<Repository>("/api/repositories/open", Object.fromEntries(data)); closeDialog(); await refresh(); location.hash = repoHref(repo);
   }, "Abrir repositório");
-  else if (name === "generate") await work(async () => { const data = await api<{ mnemonic: string }>("/api/profile/generate", {}); recoveryWords(data.mnemonic, true); });
-  else if (name === "restore") openDialog("Restaurar identidade", '<p>Informe suas 24 palavras em inglês, na ordem original.</p><label class="field">Palavras de recuperação<textarea name="mnemonic" rows="5" required autocomplete="off" spellcheck="false" placeholder="Suas 24 palavras…"></textarea></label>', async data => {
-    const result = await api<{ mnemonic: string }>("/api/profile/check-words", Object.fromEntries(data)); recoveryWords(result.mnemonic, true);
+  else if (name === "generate") await work(() => showRecovery("/api/profile/generate", true));
+  else if (name === "restore") openDialog("Restaurar identidade", '<p>Informe suas 24 palavras em inglês, na ordem original.</p><label class="field">Palavras de recuperação<textarea name="mnemonic" rows="5" required autocomplete="off" spellcheck="false" placeholder="Suas 24 palavras…"></textarea></label>', async (_, secrets) => {
+    await showRecovery("/api/profile/check-words", true, secrets.mnemonic);
   }, "Verificar palavras");
-  else if (name === "recovery") await work(async () => { const result = await api<{ mnemonic: string }>("/api/profile/mnemonic", {}); recoveryWords(result.mnemonic, false); });
+  else if (name === "recovery") await work(() => showRecovery("/api/profile/mnemonic", false));
   else if (name === "backup") openDialog("Salvar backup da chave", `<p>Salve uma cópia fora das pastas dos repositórios. A proteção atual da chave será preservada. O destino deve ser um arquivo novo.</p>${field("path", "Arquivo de destino", "/pasta-segura/identidade.json")}`, async data => { await api("/api/profile/export", Object.fromEntries(data)); closeDialog(); toast("Backup da chave salvo."); }, "Salvar backup");
   else if (name === "lock") await work(async () => { await api("/api/profile/lock", {}); closeDialog(); await refresh(); toast("Identidade bloqueada."); });
   else if (name === "commit" && repo && ensureIdentity()) openDialog("Fazer commit", `<p>O backend cria e assina um snapshot dos arquivos na pasta <strong>${e(repo.name)}</strong>, respeitando .p2pgitignore e o limite de 512 KB.</p>${field("message", "Mensagem do commit", "Descreva suas alterações")}`, async data => { await api("/api/commit", { id: repo.id, message: value(data, "message") }); history = null; closeDialog(); await refresh(); await loadHistory(); toast("Commit assinado e salvo."); }, "Assinar commit");

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"fyne.io/fyne/v2"
@@ -74,7 +75,7 @@ func (w *onboarding) welcome() {
 		caption("O GitTorrent usa uma chave principal nesta máquina para criar as identidades que assinam seus repositórios, commits e pull requests."),
 		card(container.NewVBox(
 			caption("Guarde as 24 palavras de recuperação. Elas permitem restaurar a mesma chave principal."),
-			caption("Depois, escolha uma senha para criptografar o arquivo local da chave, se desejar."),
+			caption("Depois, escolha uma senha para criptografar o arquivo local da chave."),
 			caption("Você poderá salvar um backup no local que escolher. Preserve também a pasta .p2pgit de cada projeto para recuperar seus endereços."),
 		)),
 		primary("Gerar minha chave e as 24 palavras", func() {
@@ -106,13 +107,7 @@ func (w *onboarding) restoreWords() {
 			if w.desktop.busy {
 				return
 			}
-			words := []byte(field.Text)
-			payload, err := recoveryPayload(words, nil, false)
-			clear(words)
-			if err != nil {
-				dialog.ShowError(err, w.desktop.window)
-				return
-			}
+			payload := []byte(field.Text)
 			field.SetText("")
 			w.desktop.run("Verificando palavras de recuperação…", func(ctx context.Context) (func(), error) {
 				defer clear(payload)
@@ -136,7 +131,11 @@ func wordGrid(words []byte) (fyne.CanvasObject, []*widget.Label) {
 	labels := []*widget.Label{}
 	for i, word := range bytes.Fields(words) {
 		// Fyne labels require string; keep the source []byte and clear it when closing.
-		label := widget.NewLabel(fmt.Sprintf("%02d  %s", i+1, word))
+		number := strconv.Itoa(i + 1)
+		if i < 9 {
+			number = "0" + number
+		}
+		label := widget.NewLabel(number + "  " + string(word))
 		label.TextStyle = fyne.TextStyle{Monospace: true}
 		labels = append(labels, label)
 		grid.Add(card(label))
@@ -154,39 +153,23 @@ func (w *onboarding) showWords() {
 	)
 }
 func (w *onboarding) protection() {
-	encrypt := true
-	check := widget.NewCheck("Criptografar a chave nesta máquina com uma senha", func(enabled bool) {
-		encrypt = enabled
-		if enabled {
-			w.password.Enable()
-			w.confirm.Enable()
-		} else {
-			w.password.Disable()
-			w.confirm.Disable()
-		}
-	})
-	check.SetChecked(true)
 	w.password.SetPlaceHolder("Escolha uma senha")
 	w.confirm.SetPlaceHolder("Repita a senha")
 	errorLabel := caption("")
 	w.page("Proteção local · 3 de 4", "Como deseja salvar sua chave?",
-		caption("A senha protege o arquivo local. As 24 palavras continuam permitindo recuperar a chave, mesmo se você esquecer a senha."), check,
+		caption("A senha protege o arquivo local. As 24 palavras continuam permitindo recuperar a chave, mesmo se você esquecer a senha."),
 		widget.NewForm(widget.NewFormItem("Senha", w.password), widget.NewFormItem("Confirmar senha", w.confirm)),
-		caption("Se desativar a criptografia, a chave será salva com as permissões privadas do sistema."), errorLabel,
+		errorLabel,
 		container.NewHBox(widget.NewButton("Voltar às palavras", w.showWords), primary("Salvar chave nesta máquina", func() {
 			if w.desktop.busy {
 				return
 			}
-			if encrypt && (w.password.Text == "" || w.password.Text != w.confirm.Text) {
+			if w.password.Text == "" || w.password.Text != w.confirm.Text {
 				errorLabel.SetText("Preencha as duas senhas com o mesmo valor.")
 				return
 			}
 			secret := []byte(w.password.Text)
-			if !encrypt {
-				clear(secret)
-				secret = nil
-			}
-			payload, err := recoveryPayload(w.words, secret, encrypt)
+			payload, err := recoveryPayload(w.words, secret)
 			if err != nil {
 				clear(secret)
 				dialog.ShowError(err, w.desktop.window)
@@ -196,7 +179,7 @@ func (w *onboarding) protection() {
 			w.confirm.SetText("")
 			w.desktop.run("Salvando chave principal…", func(ctx context.Context) (func(), error) {
 				defer clear(payload)
-				_, err := w.desktop.backend.run(ctx, "", payload, "profile", "restore")
+				_, err := w.desktop.backend.run(ctx, "", payload, "profile", "restore", "--raw")
 				if err != nil {
 					clear(secret)
 					return nil, err
@@ -208,15 +191,18 @@ func (w *onboarding) protection() {
 				}
 				return func() {
 					d := w.desktop
-					d.clearSecret()
-					d.secret = secret
+					if w.closed {
+						clear(secret)
+						d.profile = status
+						d.updateIdentity()
+						return
+					}
+					d.replaceSecret(secret)
 					d.profile = status
 					d.unlocked = true
 					d.updateIdentity()
 					w.discardWords()
-					if !w.closed {
-						w.complete()
-					}
+					w.complete()
 				}, nil
 			})
 		})),
@@ -281,12 +267,8 @@ func (d *desktop) exportIdentityDialog(words []byte) {
 		args := []string{"profile", "export", "--out", path}
 		var payload []byte
 		if exportingWords {
-			args = []string{"profile", "save-words", "--out", path}
-			payload, err = recoveryPayload(snapshot, nil, false)
-			if err != nil {
-				dialog.ShowError(err, d.window)
-				return
-			}
+			args = []string{"profile", "save-words", "--raw", "--out", path}
+			payload = bytes.Clone(snapshot)
 		}
 		d.run("Salvando backup privado…", func(ctx context.Context) (func(), error) {
 			defer clear(payload)

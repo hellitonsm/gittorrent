@@ -64,7 +64,7 @@ func (d *desktop) identityDialog() {
 				clear(secret)
 				return nil, err
 			}
-			return func() { d.clearSecret(); d.secret = secret; d.unlocked = true; d.updateIdentity(); popup.Hide() }, nil
+			return func() { d.replaceSecret(secret); d.unlocked = true; d.updateIdentity(); popup.Hide() }, nil
 		})
 	})
 	popup = dialog.NewCustom("Desbloquear identidade", "Fechar", container.NewVBox(caption(d.profile.Path), widget.NewForm(widget.NewFormItem("Senha", password)), submit), d.window)

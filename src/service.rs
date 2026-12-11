@@ -295,12 +295,6 @@ where
     F: Future<Output = ()>,
 {
     let config = ServiceConfig::load(config_path)?;
-    std::env::set_current_dir(&config.working_dir).with_context(|| {
-        format!(
-            "definindo diretório de trabalho {}",
-            config.working_dir.display()
-        )
-    })?;
     match config.kind {
         ServiceKind::Registry => {
             let listen = config
@@ -318,6 +312,12 @@ where
         ServiceKind::Daemon => {
             #[cfg(feature = "network")]
             {
+                std::env::set_current_dir(&config.working_dir).with_context(|| {
+                    format!(
+                        "definindo diretório de trabalho {}",
+                        config.working_dir.display()
+                    )
+                })?;
                 let bootstrap = if config.bootstrap.is_empty() {
                     crate::p2p::default_bootstrap()
                 } else {
@@ -337,6 +337,64 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn registry_service_starts_stops_and_restarts_with_same_identity() -> anyhow::Result<()> {
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir()?;
+        let working_dir = temp.path().join("work");
+        let data_dir = temp.path().join("p2pgit/registry");
+        let config_path = temp.path().join("p2pgit/services/registry/config.json");
+        let reservation = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let listen = reservation.local_addr()?;
+        drop(reservation);
+        let config = ServiceConfig {
+            version: 1,
+            kind: ServiceKind::Registry,
+            working_dir,
+            data_dir: data_dir.clone(),
+            listen: Some(listen),
+            tls_cert: None,
+            tls_key: None,
+            bootstrap: vec![],
+            relays: vec![],
+        };
+        config.write_restricted(&config_path)?;
+        let identity_file = data_dir.join("registry-identity.json");
+        let mut public_key = None;
+        for _ in 0..2 {
+            let (stop, shutdown) = tokio::sync::oneshot::channel();
+            let config = config_path.clone();
+            let service = tokio::spawn(async move {
+                run(&config, async {
+                    let _ = shutdown.await;
+                })
+                .await
+            });
+            let stream = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Ok(stream) = tokio::net::TcpStream::connect(listen).await {
+                        return Ok(stream);
+                    }
+                    if service.is_finished() {
+                        anyhow::bail!("O registry saiu antes de aceitar conexões");
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await??;
+            drop(stream);
+            let identity: crate::identity::RepoIdentity =
+                crate::fsutil::read_private_json(&identity_file)?;
+            let key = identity.public_key_hex.clone();
+            assert_eq!(public_key.get_or_insert_with(|| key.clone()).as_str(), key);
+            let _ = stop.send(());
+            tokio::time::timeout(Duration::from_secs(10), service).await???;
+            assert!(tokio::net::TcpStream::connect(listen).await.is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn config_is_private_and_contains_paths_and_relays_not_key_material() {
@@ -399,7 +457,7 @@ mod tests {
     fn windows_installer_uses_per_service_accounts_and_scoped_acls() {
         let script = include_str!("../scripts/p2pgit-service.ps1");
         assert!(script.contains(r"NT SERVICE\$serviceName"));
-        assert!(script.contains(r#""obj= $serviceAccount""#));
+        assert!(script.contains("'obj=' $serviceAccount"));
         assert!(script.contains(r#"Invoke-Icacls $ConfigPath "(R,WDAC)""#));
         assert!(script.contains(r#"Invoke-Icacls $dataDirectory "(OI)(CI)F" -Recursive"#));
         assert!(script.contains(r#"Invoke-Icacls $settings.tls_key "(R,WDAC)""#));

@@ -405,10 +405,6 @@ pub fn lock_repository_read_only(root: &Dir) -> anyhow::Result<Option<std::fs::F
     Ok(Some(file))
 }
 
-pub fn downgrade_repository_lock(file: &std::fs::File) -> anyhow::Result<()> {
-    fs2::FileExt::try_lock_shared(file).context("Outra operação está alterando este repositório")
-}
-
 /// `true` se o caminho existe na árvore (sem seguir symlinks).
 pub fn path_exists(root: &Dir, path: &Path) -> bool {
     root.symlink_metadata(path).is_ok()

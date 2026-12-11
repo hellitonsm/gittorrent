@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"image/png"
 	"os"
@@ -107,11 +109,13 @@ func TestGoClientUsesEncryptedRustProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload, err := recoveryPayload(words, password, true)
+	payload, err := recoveryPayload(words, password)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.run(ctx, "", payload, "profile", "restore"); err != nil {
+	defer clear(words)
+	defer clear(payload)
+	if _, err := b.run(ctx, "", payload, "profile", "restore", "--raw"); err != nil {
 		t.Fatal(err)
 	}
 	profile, err := b.profile(ctx)
@@ -230,19 +234,30 @@ func saveScreenshot(t *testing.T, window fyne.Window, path string) {
 
 func TestRecoveryPayloadKeepsPasswordIndependentFromMnemonic(t *testing.T) {
 	words := []byte(strings.Repeat("abandon ", 23) + "art")
-	encrypted, err := recoveryPayload(words, []byte("senha local"), true)
+	password := []byte("senha local \"é\\")
+	framed, err := recoveryPayload(words, password)
 	if err != nil {
 		t.Fatal(err)
 	}
-	plain, err := recoveryPayload(words, nil, false)
-	if err != nil {
-		t.Fatal(err)
+	defer clear(framed)
+	length := int(binary.BigEndian.Uint16(framed))
+	if length != len(password) || !bytes.Equal(framed[2:2+length], password) || !bytes.Equal(framed[2+length:], words) {
+		t.Fatal("a senha ou as palavras foram alteradas")
 	}
-	var first, second map[string]interface{}
-	if json.Unmarshal(encrypted, &first) != nil || json.Unmarshal(plain, &second) != nil {
-		t.Fatal("JSON inválido")
+	if _, err := recoveryPayload(words, nil); err == nil {
+		t.Fatal("restauração aceitou uma senha vazia")
 	}
-	if first["mnemonic"] != second["mnemonic"] || second["password"] != nil {
-		t.Fatal("senha alterou as palavras")
+}
+func TestDesktopWipesPasswordBuffersOnReplacementAndLock(t *testing.T) {
+	first := []byte("first disposable password")
+	second := []byte("replacement disposable password")
+	d := &desktop{secret: first}
+	d.replaceSecret(second)
+	if !bytes.Equal(first, make([]byte, len(first))) {
+		t.Fatal("o buffer anterior manteve bytes da senha")
+	}
+	d.clearSecret()
+	if d.secret != nil || !bytes.Equal(second, make([]byte, len(second))) {
+		t.Fatal("o bloqueio não zerou o buffer da senha")
 	}
 }

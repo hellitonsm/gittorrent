@@ -1,13 +1,14 @@
 //! P0 #2: recuperação de transação interrompida antes do próximo comando.
 
 use std::{fs, path::Path, process::Command};
+mod support;
 
 fn p2pgit() -> Command {
     Command::new(env!("CARGO_BIN_EXE_git_torrent"))
 }
 
 fn run(dir: &Path, args: &[&str]) -> std::process::Output {
-    p2pgit().current_dir(dir).args(args).output().unwrap()
+    support::run_with_password(p2pgit().current_dir(dir).args(args))
 }
 
 fn ok(dir: &Path, args: &[&str]) -> std::process::Output {

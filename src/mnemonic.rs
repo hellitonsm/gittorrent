@@ -13,7 +13,7 @@ pub fn encode(key: &[u8; 32]) -> Zeroizing<String> {
     let mut bits = Zeroizing::new([0u8; 33]);
     bits[..32].copy_from_slice(key);
     bits[32] = Sha256::digest(key)[0];
-    let mut phrase = Zeroizing::new(String::new());
+    let mut phrase = Zeroizing::new(String::with_capacity(24 * 9));
     for word in 0..24 {
         let mut index = 0usize;
         for offset in 0..11 {

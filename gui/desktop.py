@@ -11,12 +11,19 @@ import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
 
 
+def take_password(field):
+    try:
+        return bytearray(field.get(), "utf-8")
+    finally:
+        field.delete(0, "end")
+
+
 class Desktop:
     def __init__(self, root, binary):
         self.root, self.binary = root, binary
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.busy = False
-        self.secret = ""
+        self.secret = bytearray()
         self.repo = None
         self.state = {}
         root.title("GitTorrent")
@@ -46,13 +53,24 @@ class Desktop:
         ttk.Label(root, textvariable=self.note, padding=(25, 9), style="Muted.TLabel").pack(fill="x")
         self.run("Lendo perfil…", lambda: self.call(["profile", "status"]), self.start)
 
-    def call(self, args, cwd=None, secret=""):
-        proc = subprocess.run([self.binary, *args], cwd=cwd, input=secret.encode(),
+    def call(self, args, cwd=None, secret=None):
+        proc = subprocess.run([self.binary, *args], cwd=cwd, input=secret if secret is not None else b"",
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         output = re.sub(r"\x1b\[[0-9;]*m", "", proc.stdout.decode("utf-8", "replace")).strip()
         if proc.returncode:
             raise ValueError(output or "O comando terminou sem concluir a operação.")
         return output
+
+    def clear_secret(self):
+        self.secret[:] = bytes(len(self.secret))
+        self.secret = bytearray()
+
+    def call_with_candidate(self, args, candidate):
+        try:
+            return self.call(args, secret=candidate)
+        except BaseException:
+            candidate[:] = bytes(len(candidate))
+            raise
 
     def run(self, label, work, success):
         if self.busy:
@@ -91,7 +109,7 @@ class Desktop:
         if self.busy:
             self.root.bell()
             return
-        self.secret = ""
+        self.clear_secret()
         self.worker.shutdown(wait=False)
         self.root.destroy()
 
@@ -102,7 +120,7 @@ class Desktop:
 
     def entry(self, label, value="", hidden=False):
         ttk.Label(self.body, text=label).pack(anchor="w", pady=(8, 3))
-        widget = ttk.Entry(self.body, show="•" if hidden else "")
+        widget = ttk.Entry(self.body, show="•" if hidden else "", exportselection=not hidden)
         widget.insert(0, value)
         widget.pack(fill="x", ipady=4)
         return widget
@@ -130,43 +148,44 @@ class Desktop:
         ttk.Label(self.body, text="A chave principal protege as identidades dos seus repositórios. "
                   "Guarde uma cópia deste arquivo após a criação.", wraplength=650).pack(anchor="w")
         ttk.Label(self.body, text=self.profile["path"], style="Muted.TLabel").pack(anchor="w", pady=6)
-        protect = tk.BooleanVar(value=True)
-        def toggle():
-            for field in (password, confirm):
-                field.state(["!disabled" if protect.get() else "disabled"])
-        ttk.Checkbutton(self.body, text="Criptografar com senha", variable=protect,
-                        command=toggle).pack(anchor="w", pady=(12, 0))
         password = self.entry("Senha", hidden=True)
         confirm = self.entry("Repita a senha", hidden=True)
         password.focus()
         def create():
-            encrypted = protect.get()
-            secret = password.get() if encrypted else ""
-            if encrypted and (not secret or secret != confirm.get()):
+            secret = take_password(password)
+            try:
+                confirmation = take_password(confirm)
+            except BaseException:
+                secret[:] = bytes(len(secret))
+                raise
+            matches = bool(secret) and secret == confirmation
+            confirmation[:] = bytes(len(confirmation))
+            if not matches:
+                secret[:] = bytes(len(secret))
                 messagebox.showerror("Senha", "Preencha as duas senhas com o mesmo valor.")
                 return
             def ready(_):
-                self.profile.update(exists=True, encrypted=encrypted)
+                self.profile.update(exists=True, encrypted=True)
+                self.clear_secret()
                 self.secret = secret
                 self.home()
             self.run("Criando chave local…",
-                     lambda: self.call(["profile", "create"] + (["--encrypt"] if encrypted else []),
-                                       secret=secret), ready)
+                     lambda: self.call_with_candidate(["profile", "create"], secret), ready)
         self.button("Criar chave e continuar", create, True)
 
     def lock_profile(self):
-        self.secret = ""
+        self.clear_secret()
         self.lock.pack_forget()
         self.page("Desbloqueie sua chave")
         field = self.entry("Senha da chave principal", hidden=True)
         field.focus()
         def unlock():
-            secret = field.get()
-            field.delete(0, "end")
+            secret = take_password(field)
             def ready(_):
+                self.clear_secret()
                 self.secret = secret
                 self.home()
-            self.run("Desbloqueando…", lambda: self.call(["profile", "unlock"], secret=secret), ready)
+            self.run("Desbloqueando…", lambda: self.call_with_candidate(["profile", "unlock"], secret), ready)
         self.button("Desbloquear", unlock, True)
         field.bind("<Return>", lambda _: unlock())
 

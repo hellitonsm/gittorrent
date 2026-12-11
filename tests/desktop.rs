@@ -1,4 +1,5 @@
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
@@ -36,10 +37,12 @@ fn ok(output: Output) -> Vec<u8> {
 }
 
 #[test]
-fn profile_without_password_creates_distinct_repositories_and_refuses_overwrite() {
+fn protected_profile_creates_distinct_repositories_and_refuses_overwrite() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
-    let cli = |args: &[&str]| run(home, home, args, "");
+    let cli = |args: &[&str]| run(home, home, args, "senha de teste");
+    assert!(!run(home, home, &["profile", "create"], "").status.success());
+    assert!(!home.join(".p2pgit/desktop/profile.json").exists());
     ok(cli(&["profile", "create"]));
     ok(cli(&["new", "one"]));
     ok(cli(&["new", "two"]));
@@ -50,6 +53,84 @@ fn profile_without_password_creates_distinct_repositories_and_refuses_overwrite(
     };
     assert_ne!(status("one")["address"], status("two")["address"]);
     assert!(status("one")["head"].is_null());
+}
+
+#[test]
+fn protecting_legacy_profile_and_repository_preserves_signing_keys() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let profile = home.join(".p2pgit/desktop/profile.json");
+    fs::create_dir_all(profile.parent().unwrap()).unwrap();
+    let seed = [7u8; 32];
+    fs::write(
+        &profile,
+        serde_json::to_vec(&serde_json::json!({"format": "plain-v1", "seed": seed})).unwrap(),
+    )
+    .unwrap();
+    let words = ok(run(home, home, &["profile", "mnemonic"], ""));
+    ok(run(home, home, &["profile", "protect"], "nova senha"));
+    let protected: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+    assert!(protected.get("seed").is_none());
+    assert_eq!(
+        words,
+        ok(run(home, home, &["profile", "mnemonic"], "nova senha"))
+    );
+    assert!(!run(home, home, &["profile", "protect"], "outra senha")
+        .status
+        .success());
+
+    let repo = home.join("legacy-repository");
+    let identity_path = repo.join(".p2pgit/identity.json");
+    fs::create_dir_all(identity_path.parent().unwrap()).unwrap();
+    let public = ed25519_dalek::SigningKey::from_bytes(&seed)
+        .verifying_key()
+        .to_bytes();
+    let mut checksum = Sha256::new();
+    checksum.update(b".p2pgit checksum");
+    checksum.update(public);
+    let mut address = public.to_vec();
+    address.extend_from_slice(&checksum.finalize()[..2]);
+    address.push(3);
+    let address = format!(
+        "{}.p2pgit",
+        data_encoding::BASE32_NOPAD.encode(&address).to_lowercase()
+    );
+    let identity = serde_json::json!({
+        "public_key_hex": hex::encode(public), "private_key_hex": hex::encode(seed),
+        "onion_like_address": address,
+    });
+    fs::write(&identity_path, serde_json::to_vec(&identity).unwrap()).unwrap();
+    fs::write(repo.join("a.txt"), "antes").unwrap();
+    ok(run(home, &repo, &["commit", "-m", "antes"], ""));
+    let status = ok(run(home, &repo, &["status", "--json"], ""));
+    ok(run(
+        home,
+        &repo,
+        &["profile", "protect-repository"],
+        "senha do repositorio",
+    ));
+    let stored: Value = serde_json::from_slice(&fs::read(&identity_path).unwrap()).unwrap();
+    assert_eq!(stored["public_key_hex"], identity["public_key_hex"]);
+    assert!(stored.get("private_key_hex").is_none());
+    assert!(stored["signing_vault"]["ciphertext"].is_array());
+    assert_eq!(status, ok(run(home, &repo, &["status", "--json"], "")));
+    fs::write(repo.join("a.txt"), "depois").unwrap();
+    assert!(!run(home, &repo, &["commit", "-m", "negado"], "incorreta")
+        .status
+        .success());
+    assert_eq!(status, ok(run(home, &repo, &["status", "--json"], "")));
+    ok(run(
+        home,
+        &repo,
+        &["commit", "-m", "depois"],
+        "senha do repositorio",
+    ));
+    ok(run(
+        home,
+        &repo,
+        &["verify", ".", "--owner", &address, "--chain"],
+        "",
+    ));
 }
 
 // Exercise the local export path without attempting to publish a PR on the DHT.
@@ -195,7 +276,7 @@ fn mnemonic_restores_existing_signer_and_exports_private_backups() {
     let public: Value =
         serde_json::from_slice(&fs::read(repo.join(".p2pgit/identity.json")).unwrap()).unwrap();
     // The same words restore the master key without the old local password.
-    let restored = serde_json::json!({"mnemonic": phrase, "password": null}).to_string();
+    let restored = serde_json::json!({"mnemonic": phrase, "password": "senha nova"}).to_string();
     ok(run(
         &restored_home,
         &restored_home,
@@ -207,7 +288,7 @@ fn mnemonic_restores_existing_signer_and_exports_private_backups() {
         &restored_home,
         &repo,
         &["commit", "-m", "recuperado"],
-        "",
+        "senha nova",
     ));
     let head = fs::read_to_string(repo.join(".p2pgit/HEAD")).unwrap();
     let commit: Value = serde_json::from_slice(

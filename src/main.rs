@@ -274,28 +274,46 @@ enum Commands {
 #[derive(Subcommand)]
 enum ProfileCommands {
     Create {
-        #[arg(long)]
+        #[arg(long, hide = true)]
         encrypt: bool,
     },
+    /// Protege a chave principal de um perfil antigo sem alterar a identidade.
+    Protect,
+    /// Protege a chave de um repositório antigo no diretório atual.
+    ProtectRepository,
     Status,
     Unlock,
     /// Gera 24 palavras sem persistir uma chave (JSON privado na saída padrão).
-    Generate,
+    Generate {
+        #[arg(long, hide = true)]
+        raw: bool,
+    },
     /// Restaura a chave a partir de JSON com mnemonic e password pela entrada padrão.
-    Restore,
+    Restore {
+        #[arg(long, hide = true)]
+        raw: bool,
+    },
     /// Mostra as palavras da chave existente (senha pela entrada padrão).
-    Mnemonic,
+    Mnemonic {
+        #[arg(long, hide = true)]
+        raw: bool,
+    },
     /// Exporta uma cópia do perfil, preservando sua criptografia.
     Export {
         #[arg(long)]
         out: PathBuf,
     },
     /// Valida e normaliza as 24 palavras recebidas pela entrada padrão.
-    CheckWords,
+    CheckWords {
+        #[arg(long, hide = true)]
+        raw: bool,
+    },
     /// Salva as palavras recebidas pela entrada padrão em um arquivo privado.
     SaveWords {
         #[arg(long)]
         out: PathBuf,
+        #[arg(long, hide = true)]
+        raw: bool,
     },
 }
 
@@ -1363,32 +1381,26 @@ fn detect_conflicts(local_head: &Commit, base: &Commit, proposed: &Commit) -> Ve
 /// publicar um commit que o próximo comando mutante reverteria. O guard é
 /// retornado para permanecer ativo durante toda a leitura do chamador.
 fn recover_for_readers(root: &Dir, root_path: &Path) -> anyhow::Result<Option<std::fs::File>> {
-    let lock = match worktree::lock_repository(root) {
-        Ok(lock) => {
-            transaction::recover_pending(root, root_path)?;
-            worktree::downgrade_repository_lock(&lock)?;
-            return Ok(Some(lock));
+    loop {
+        let read_lock = worktree::lock_repository_read_only(root)?;
+        if read_lock.is_some() && !transaction::has_pending(root)? {
+            return Ok(read_lock);
         }
-        Err(error) => error,
-    };
-
-    let Some(read_lock) = worktree::lock_repository_read_only(root).map_err(|_| lock)? else {
-        anyhow::ensure!(
-            !transaction::has_pending(root)?,
-            "Transação pendente requer acesso de escrita para recuperação"
-        );
-        return Ok(None);
-    };
-    if !transaction::has_pending(root)? {
-        return Ok(Some(read_lock));
+        drop(read_lock);
+        match worktree::lock_repository(root) {
+            Ok(_write_lock) => transaction::recover_pending(root, root_path)?,
+            Err(error) => {
+                let read_lock = worktree::lock_repository_read_only(root).map_err(|_| error)?;
+                anyhow::ensure!(
+                    !transaction::has_pending(root)?,
+                    "Transação pendente requer acesso de escrita para recuperação"
+                );
+                return Ok(read_lock);
+            }
+        }
+        // Release the recovery lock before taking a shared lock on Windows.
+        // Recheck under that shared lock in case another writer was interrupted.
     }
-
-    drop(read_lock);
-    let lock = worktree::lock_repository(root)
-        .context("Transação pendente requer acesso de escrita para recuperação")?;
-    transaction::recover_pending(root, root_path)?;
-    worktree::downgrade_repository_lock(&lock)?;
-    Ok(Some(lock))
 }
 
 /// P0 #1: antes de substituir/remover arquivos, compara a árvore de trabalho
@@ -1580,19 +1592,13 @@ struct MountOptions<'a> {
     relays: &'a [String],
     policy: GuardPolicy,
     depth: u32,
+    prefix: &'a Path,
 }
 
 #[cfg(feature = "network")]
 struct MountContext<'a> {
-    visited: &'a mut HashSet<String>,
+    ancestors: &'a mut HashSet<String>,
     resolved: &'a mut Vec<serde_json::Value>,
-}
-
-/// Cada dependência é resolvida na DHT e gravada no `mount_path`; falhas individuais são registradas.
-#[cfg(feature = "network")]
-/// Caminho ambiente do ponto de montagem da dependência.
-fn mount_path_for(dep: &LinkedRepository, root_path: &Path) -> PathBuf {
-    root_path.join(&dep.mount_path)
 }
 
 /// Monta uma dependência resolvida no `mount_path`, sob o lock do próprio
@@ -1629,17 +1635,25 @@ async fn mount_dependencies(
     }
     for dep in &head.linked_repos {
         dep.validate()?;
+        let mount_path = options.prefix.join(&dep.mount_path);
+        let mount_path_text = mount_path
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
         let canonical_target = RepoIdentity::canonical_address(&dep.target_address_or_alias)
             .unwrap_or_else(|_| dep.target_address_or_alias.clone());
-        let id = format!(
-            "{}#{}#{}",
-            network::dep_identity_key(&canonical_target, &dep.pinned_commit_hash),
-            dep.mount_path,
-            root.canonicalize(".").unwrap_or_default().display()
-        );
-        if !context.visited.insert(id) {
+        if context.ancestors.contains(&dep.pinned_commit_hash) {
+            context.resolved.push(serde_json::json!({
+                "name": dep.name,
+                "target": dep.target_address_or_alias,
+                "pinned_commit_hash": dep.pinned_commit_hash,
+                "mount_path": mount_path_text,
+                "status": "skipped",
+                "reason": "ciclo de dependências",
+            }));
             warn!(
-                "[deps] ciclo ou dependência duplicada em '{}' — ignorada",
+                "[deps] ciclo de dependências em '{}' — ignorado",
                 dep.target_address_or_alias
             );
             continue;
@@ -1663,7 +1677,7 @@ async fn mount_dependencies(
                             "name": dep.name,
                             "target": dep.target_address_or_alias,
                             "pinned_commit_hash": dep.pinned_commit_hash,
-                            "mount_path": dep.mount_path,
+                            "mount_path": mount_path_text,
                             "status": "failed",
                             "reason": format!("{error:#}"),
                         }));
@@ -1676,7 +1690,7 @@ async fn mount_dependencies(
                     "target": dep.target_address_or_alias,
                     "address": address,
                     "pinned_commit_hash": dep.pinned_commit_hash,
-                    "mount_path": dep.mount_path,
+                    "mount_path": mount_path_text,
                     "status": "ok",
                 }));
                 info!(
@@ -1686,18 +1700,22 @@ async fn mount_dependencies(
                     commit.files.len()
                 );
                 if options.depth > 1 {
-                    let nested_root = mount_path_for(dep, root_path);
-                    Box::pin(mount_dependencies(
+                    let nested_root = root_path.join(&dep.mount_path);
+                    context.ancestors.insert(dep.pinned_commit_hash.clone());
+                    let nested = Box::pin(mount_dependencies(
                         &commit,
                         &mount,
                         &nested_root,
                         MountOptions {
                             depth: options.depth - 1,
+                            prefix: &mount_path,
                             ..options
                         },
                         context,
                     ))
-                    .await?;
+                    .await;
+                    context.ancestors.remove(&dep.pinned_commit_hash);
+                    nested?;
                 }
             }
             Err(e) => {
@@ -1705,7 +1723,7 @@ async fn mount_dependencies(
                     "name": dep.name,
                     "target": dep.target_address_or_alias,
                     "pinned_commit_hash": dep.pinned_commit_hash,
-                    "mount_path": dep.mount_path,
+                    "mount_path": mount_path_text,
                     "status": "failed",
                     "reason": e.to_string(),
                 }));
@@ -1788,10 +1806,10 @@ async fn mount_cloned_dependencies(
     } else {
         bootstrap.to_vec()
     };
-    let mut visited = HashSet::new();
+    let mut ancestors = HashSet::from([head.compute_hash()]);
     let mut resolved: Vec<serde_json::Value> = Vec::new();
     let mut context = MountContext {
-        visited: &mut visited,
+        ancestors: &mut ancestors,
         resolved: &mut resolved,
     };
     mount_dependencies(
@@ -1803,6 +1821,7 @@ async fn mount_cloned_dependencies(
             relays,
             policy,
             depth,
+            prefix: Path::new(""),
         },
         &mut context,
     )
@@ -1885,14 +1904,22 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Gui => desktop::launch()?,
         Commands::Profile { command } => match command {
-            ProfileCommands::Create { encrypt } => profile::create(encrypt)?,
+            ProfileCommands::Create { .. } => profile::create()?,
+            ProfileCommands::Protect => profile::protect()?,
+            ProfileCommands::ProtectRepository => {
+                let password = profile::new_password()?;
+                let root = worktree::open_existing_root(Path::new("."))?
+                    .context("Repositório inexistente")?;
+                let _lock = worktree::lock_repository(&root)?;
+                profile::protect_repository(Path::new(IDENTITY_FILE), &password)?;
+            }
             ProfileCommands::Status => profile::status()?,
-            ProfileCommands::Generate => profile::generate_words()?,
-            ProfileCommands::Restore => profile::restore()?,
-            ProfileCommands::Mnemonic => profile::show_words()?,
-            ProfileCommands::CheckWords => profile::check_words()?,
+            ProfileCommands::Generate { raw } => profile::generate_words(raw)?,
+            ProfileCommands::Restore { raw } => profile::restore(raw)?,
+            ProfileCommands::Mnemonic { raw } => profile::show_words(raw)?,
+            ProfileCommands::CheckWords { raw } => profile::check_words(raw)?,
             ProfileCommands::Export { out } => profile::export(&out)?,
-            ProfileCommands::SaveWords { out } => profile::save_words(&out)?,
+            ProfileCommands::SaveWords { out, raw } => profile::save_words(&out, raw)?,
             ProfileCommands::Unlock => {
                 profile::unlock()?;
             }
@@ -2212,6 +2239,7 @@ async fn main() -> anyhow::Result<()> {
                 anyhow::bail!("Já existe um repositório deste diretório.");
             }
 
+            let password = profile::new_password()?;
             let root = worktree::open_root(Path::new("."))?;
             let _operation_lock = worktree::lock_repository(&root)?;
             anyhow::ensure!(
@@ -2220,10 +2248,11 @@ async fn main() -> anyhow::Result<()> {
             );
             let previous = provenance::local_head(&root)?;
             let id = RepoIdentity::generate(alias.clone());
+            let sealed = profile::seal_repository(&id, &password)?;
             provenance::ensure_origin(&root, &id, previous.as_ref())?;
             fs::create_dir_all(".p2pgit")?;
             prepare_state_directory(Path::new(".p2pgit"))?;
-            fsutil::atomic_write(Path::new(IDENTITY_FILE), &serde_json::to_vec_pretty(&id)?)?;
+            fsutil::atomic_write(Path::new(IDENTITY_FILE), &sealed)?;
             fsutil::restrict_owner_readwrite(Path::new(IDENTITY_FILE))?;
 
             // Arquivos padrão `.binary` e `.p2pdeps`.
@@ -2244,10 +2273,7 @@ async fn main() -> anyhow::Result<()> {
             info!("Repositório inicializado com sucesso!");
             info!("Endereço p2pgit (formato Tor): {}", id.onion_like_address);
             info!("Chave Pública      : {}", id.public_key_hex);
-            info!(
-                "Chave Privada      : [SALVA EM {} - NÃO COMPARTILHE]",
-                IDENTITY_FILE
-            );
+            info!("Chave Privada      : [CIFRADA EM {}]", IDENTITY_FILE);
 
             if let Some(a) = alias {
                 let record = AliasRecord::new(&id, &a, DEFAULT_CLIENT_NAMESPACE)?;
@@ -3094,9 +3120,8 @@ async fn main() -> anyhow::Result<()> {
             let root_path = Path::new(".");
             let root = worktree::open_root(root_path)?;
             let _reader_lock = recover_for_readers(&root, root_path)?;
-            let id = profile::read_signer(Path::new(IDENTITY_FILE))
+            let id = profile::read_public_identity(Path::new(IDENTITY_FILE))
                 .context("Esta pasta não contém um repositório GitTorrent inicializado.")?;
-            naming::validate_secret_identity(&id)?;
             anyhow::ensure!(
                 provenance::address_key(&id.onion_like_address)? == id.public_key_hex,
                 "Identidade local adulterada"
@@ -3602,6 +3627,115 @@ async fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[cfg(feature = "network")]
+    #[tokio::test]
+    async fn recursively_mounts_pinned_dependencies_from_dht() -> anyhow::Result<()> {
+        fn signed(
+            id: &RepoIdentity,
+            text: &str,
+            deps: Vec<LinkedRepository>,
+        ) -> anyhow::Result<Commit> {
+            Commit::create_signed(
+                id,
+                None,
+                text.into(),
+                BTreeMap::from([("data.txt".into(), text.into())]),
+                Vec::new(),
+                deps,
+                false,
+            )
+        }
+
+        fn link(name: &str, mount: &str, id: &RepoIdentity, commit: &Commit) -> LinkedRepository {
+            LinkedRepository {
+                name: name.into(),
+                target_address_or_alias: id.onion_like_address.clone(),
+                pinned_commit_hash: commit.compute_hash(),
+                mount_path: mount.into(),
+            }
+        }
+
+        let leaf_id = RepoIdentity::generate(None);
+        let middle_id = RepoIdentity::generate(None);
+        let leaf = signed(&leaf_id, "leaf pinned revision", vec![])?;
+        let middle = signed(
+            &middle_id,
+            "middle pinned revision",
+            vec![link("leaf", "vendor/leaf", &leaf_id, &leaf)],
+        )?;
+        let remote = p2p::P2pNode::new(vec![], vec![]).await?;
+        let address = remote
+            .dialable_addrs()
+            .into_iter()
+            .find(|addr| addr.to_string().starts_with("/ip4/127.0.0.1/"))
+            .context("O nó DHT de teste não publicou endereço de loopback")?;
+        let mut publisher = p2p::P2pNode::new(vec![address.clone()], vec![]).await?;
+        for (identity, commit) in [(&leaf_id, &leaf), (&middle_id, &middle)] {
+            publisher
+                .put_record(
+                    &network::commit_record_key(
+                        &identity.onion_like_address,
+                        Some(&commit.compute_hash()),
+                    ),
+                    serde_json::to_vec(commit)?,
+                )
+                .await?;
+        }
+
+        let head = signed(
+            &RepoIdentity::generate(None),
+            "root",
+            vec![
+                link("middle", "deps/middle", &middle_id, &middle),
+                link("direct", "deps/direct", &leaf_id, &leaf),
+            ],
+        )?;
+        let temp = tempfile::tempdir()?;
+        let roots = [temp.path().join("shallow"), temp.path().join("deep")];
+        for (directory, depth) in roots.iter().zip([1, 2]) {
+            let root = worktree::open_root(directory)?;
+            mount_cloned_dependencies(
+                &head,
+                &root,
+                directory,
+                &[address.to_string()],
+                &[],
+                GuardPolicy::DenyAll,
+                depth,
+            )
+            .await?;
+            let lock: Vec<serde_json::Value> =
+                serde_json::from_slice(&fs::read(directory.join(".p2pgit/deps.lock"))?)?;
+            assert!(lock.iter().all(|entry| entry["status"] == "ok"), "{lock:?}");
+            assert_eq!(
+                fs::read_to_string(directory.join("deps/middle/data.txt"))?,
+                "middle pinned revision"
+            );
+            assert_eq!(
+                fs::read_to_string(directory.join("deps/direct/data.txt"))?,
+                "leaf pinned revision"
+            );
+            let nested = directory.join("deps/middle/vendor/leaf");
+            if depth == 1 {
+                assert!(!nested.exists());
+                assert_eq!(lock.len(), 2);
+            } else {
+                assert_eq!(
+                    fs::read_to_string(nested.join("data.txt"))?,
+                    "leaf pinned revision"
+                );
+                assert_eq!(
+                    fs::read_to_string(nested.join(HEAD_FILE))?.trim(),
+                    leaf.compute_hash()
+                );
+                assert_eq!(lock.len(), 3);
+                assert_eq!(lock[1]["mount_path"], "deps/middle/vendor/leaf");
+                assert_eq!(lock[1]["pinned_commit_hash"], leaf.compute_hash());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn list_prs_cli_exposes_pagination_flags() {

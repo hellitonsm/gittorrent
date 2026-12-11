@@ -2,10 +2,25 @@ import { access, chmod, mkdir, readFile, realpath, rename, writeFile } from "nod
 import { constants } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
+import type { FileSink } from "bun";
 import type { Activity, Commit, Profile, Repository, RepoStatus } from "./src/types";
+import { readPrivateBytes } from "./secret";
 
 const stripAnsi = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, "").trim();
 export const repoId = (path: string) => Bun.hash(path).toString(16);
+
+async function sendPrivateInput(stdin: FileSink, secret?: Uint8Array) {
+  const copy = secret && new Uint8Array(secret);
+  try {
+    if (copy?.length) {
+      stdin.write(copy);
+      await stdin.flush();
+    }
+  } finally {
+    try { await stdin.end(); }
+    finally { copy?.fill(0); }
+  }
+}
 
 export async function resolveBackend(explicit?: string) {
   const name = process.platform === "win32" ? "git_torrent.exe" : "git_torrent";
@@ -48,22 +63,43 @@ export class Backend {
     this.activity = this.activity.slice(-100);
   }
 
-  async run(args: string[], cwd = this.workspace, secret = "") {
+  async run(args: string[], cwd = this.workspace, secret?: Uint8Array) {
     const child = Bun.spawn([this.binary, ...args], {
       cwd, env: { ...this.env, NO_COLOR: "1", P2PGIT_LOG: "info" },
-      stdin: new TextEncoder().encode(secret), stdout: "pipe", stderr: "pipe",
+      stdin: "pipe", stdout: "pipe", stderr: "pipe",
     });
     const timeout = setTimeout(() => child.kill(), 180_000);
     try {
       const [out, err, code] = await Promise.all([
         new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+        sendPrivateInput(child.stdin, secret),
       ]);
       if (code !== 0) throw new Error(stripAnsi(err || out) || "O backend interrompeu a operação.");
       return stripAnsi(out);
-    } finally { clearTimeout(timeout); }
+    } finally { clearTimeout(timeout); if (child.exitCode === null) child.kill(); }
   }
 
-  async profile(secret?: string): Promise<Profile> {
+  async privateWords(command: "generate" | "mnemonic" | "check-words", input?: Uint8Array) {
+    const child = Bun.spawn([this.binary, "profile", command, "--raw"], {
+      cwd: this.workspace, env: { ...this.env, NO_COLOR: "1" },
+      stdin: "pipe", stdout: "pipe", stderr: "ignore",
+    });
+    const timeout = setTimeout(() => child.kill(), 180_000);
+    try {
+      const [output, exited, sent] = await Promise.allSettled([
+        readPrivateBytes(child.stdout, 24 * 9), child.exited, sendPrivateInput(child.stdin, input),
+      ]);
+      if (output.status === "fulfilled") {
+        if (output.value.length && exited.status === "fulfilled" && exited.value === 0 && sent.status === "fulfilled") {
+          return output.value;
+        }
+        output.value.fill(0);
+      }
+      throw new Error(command === "check-words" ? "Confira a ordem e a grafia das 24 palavras." : "Não foi possível obter as palavras de recuperação.");
+    } finally { clearTimeout(timeout); if (child.exitCode === null) child.kill(); }
+  }
+
+  async profile(secret?: Uint8Array): Promise<Profile> {
     const status = JSON.parse(await this.run(["profile", "status"]));
     return { ...status, unlocked: status.exists && (!status.encrypted || secret !== undefined) };
   }
@@ -130,15 +166,21 @@ export class Backend {
     return { commits, truncated: queue.length > 0 };
   }
 
-  async startNode(id: string, owner: string, secret: string) {
+  async startNode(id: string, owner: string, secret?: Uint8Array) {
     if (!this.network) throw new Error("Compile o backend com cargo build --features network para usar a rede DHT.");
     if (this.node) throw new Error("Já existe um nó em execução. Pare-o antes de iniciar outro.");
     const cwd = this.path(id);
     const child = Bun.spawn([this.binary, "daemon"], {
-      cwd, env: { ...this.env, NO_COLOR: "1" }, stdin: new TextEncoder().encode(secret), stdout: "pipe", stderr: "pipe",
+      cwd, env: { ...this.env, NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
     });
     const node = { process: child, repoId: id, owner };
     this.node = node;
+    try { await sendPrivateInput(child.stdin, secret); }
+    catch (error) {
+      if (this.node === node) this.node = null;
+      child.kill();
+      throw error;
+    }
     this.log(`Iniciando nó DHT · ${basename(cwd)}`);
     const stream = async (source: ReadableStream<Uint8Array>) => {
       const reader = source.getReader(), decoder = new TextDecoder();

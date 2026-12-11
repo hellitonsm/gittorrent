@@ -3,15 +3,16 @@
 
 use serde_json::{json, Value};
 use std::{fs, path::Path, process::Command};
+mod support;
 
 fn run(home: &Path, cwd: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_git_torrent"))
-        .args(args)
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .current_dir(cwd)
-        .output()
-        .unwrap()
+    support::run_with_password(
+        Command::new(env!("CARGO_BIN_EXE_git_torrent"))
+            .args(args)
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .current_dir(cwd),
+    )
 }
 
 fn ok(home: &Path, cwd: &Path, args: &[&str]) {

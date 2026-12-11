@@ -9,16 +9,13 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 /// `CHECKSUM_DOMAIN` para derivação do endereço estilo Tor.
 const CHECKSUM_DOMAIN: &[u8] = b".p2pgit checksum";
 
-/// Wrapper que zera a memória ao cair (protege chaves privadas).
-#[derive(ZeroizeOnDrop)]
-#[cfg(test)]
-pub struct SigningKeyBytes(pub [u8; 32]);
-
 #[derive(Serialize, Deserialize, Clone, ZeroizeOnDrop)]
 pub struct RepoIdentity {
     pub public_key_hex: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub private_key_hex: Option<String>, // None se for apenas um clone de terceiros
+    pub private_key_hex: Option<String>, // Presente apenas no formato legado persistido.
+    #[serde(skip)]
+    signer: Option<SigningKey>,
     pub onion_like_address: String,
     pub alias: Option<String>,
 }
@@ -38,6 +35,31 @@ impl fmt::Debug for RepoIdentity {
 }
 
 impl RepoIdentity {
+    pub fn public_identity(&self) -> Self {
+        Self {
+            public_key_hex: self.public_key_hex.clone(),
+            private_key_hex: None,
+            signer: None,
+            onion_like_address: self.onion_like_address.clone(),
+            alias: self.alias.clone(),
+        }
+    }
+
+    pub fn signing_seed(&self) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+        if let Some(signer) = &self.signer {
+            let mut seed = Zeroizing::new([0; 32]);
+            seed.copy_from_slice(signer.as_bytes());
+            return Ok(seed);
+        }
+        let encoded = self.private_key_hex.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("Chave privada ausente! Você só pode criar um Fork ou PR.")
+        })?;
+        let mut seed = Zeroizing::new([0; 32]);
+        hex::decode_to_slice(encoded, seed.as_mut())
+            .map_err(|_| anyhow::anyhow!("Chave privada inválida"))?;
+        Ok(seed)
+    }
+
     /// Cria um novo par de chaves e gera o endereço estilo Tor.
     pub fn generate(alias: Option<String>) -> Self {
         let mut csprng = rng();
@@ -45,32 +67,38 @@ impl RepoIdentity {
         let verifying_key = signing_key.verifying_key();
 
         let address = Self::derive_tor_address(&verifying_key);
-        let mut priv_bytes = signing_key.to_bytes();
-        let private_key_hex = hex::encode(priv_bytes);
-        priv_bytes.zeroize();
+        let private_key_hex = hex::encode(signing_key.as_bytes());
 
         Self {
             public_key_hex: hex::encode(verifying_key.to_bytes()),
             private_key_hex: Some(private_key_hex),
+            signer: None,
             onion_like_address: address,
             alias,
         }
     }
 
     /// Cria uma identidade a partir de uma seed de assinatura de 32 bytes.
-    pub fn from_seed(mut seed: [u8; 32], alias: Option<String>) -> Self {
-        let signing_key = SigningKey::from_bytes(&seed);
+    pub fn from_seed(seed: &[u8; 32], alias: Option<String>) -> Self {
+        let signing_key = SigningKey::from_bytes(seed);
         let verifying_key = signing_key.verifying_key();
         let address = Self::derive_tor_address(&verifying_key);
-        let private_key_hex = hex::encode(seed);
-        seed.zeroize();
-
         Self {
             public_key_hex: hex::encode(verifying_key.to_bytes()),
-            private_key_hex: Some(private_key_hex),
+            private_key_hex: None,
+            signer: Some(signing_key),
             onion_like_address: address,
             alias,
         }
+    }
+
+    pub fn into_transient_signer(mut self) -> anyhow::Result<Self> {
+        if self.signer.is_none() {
+            let seed = self.signing_seed()?;
+            self.signer = Some(SigningKey::from_bytes(&seed));
+            self.private_key_hex.zeroize();
+        }
+        Ok(self)
     }
 
     /// Deriva endereço estilo Tor v3: BASE32(PUBKEY + CHECKSUM + VERSION) + ".p2pgit".
@@ -141,17 +169,12 @@ impl RepoIdentity {
 
     /// Assina o hash de um commit (apenas quem tem a chave privada consegue).
     pub fn sign_data(&self, data: &[u8]) -> anyhow::Result<String> {
-        let priv_hex = self.private_key_hex.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("Chave privada ausente! Você só pode criar um Fork ou PR.")
-        })?;
-
-        let decoded = Zeroizing::new(hex::decode(priv_hex)?);
-        let priv_bytes = Zeroizing::new(
-            <[u8; 32]>::try_from(decoded.as_slice())
-                .map_err(|_| anyhow::anyhow!("Tamanho de chave inválido"))?,
-        );
-
-        let signing_key = SigningKey::from_bytes(&priv_bytes);
+        if let Some(signer) = &self.signer {
+            return Ok(hex::encode(signer.sign(data).to_bytes()));
+        }
+        let seed = self.signing_seed()?;
+        let signing_key = SigningKey::from_bytes(&seed);
+        drop(seed);
         let signature: Signature = signing_key.sign(data);
         Ok(hex::encode(signature.to_bytes()))
     }
@@ -216,17 +239,38 @@ mod tests {
     #[test]
     fn from_seed_is_deterministic() {
         let seed = [0x42; 32];
-        let a = RepoIdentity::from_seed(seed, None);
-        let b = RepoIdentity::from_seed(seed, None);
+        let a = RepoIdentity::from_seed(&seed, None);
+        let b = RepoIdentity::from_seed(&seed, None);
         assert_eq!(a.onion_like_address, b.onion_like_address);
         assert_eq!(a.public_key_hex, b.public_key_hex);
     }
 
     #[test]
-    fn signing_key_bytes_zeroizes_on_drop() {
-        let key = SigningKeyBytes([0xAA; 32]);
-        assert_eq!(key.0[0], 0xAA);
-        // Ao cair, o zeroize deve limpar a memória.
-        drop(key);
+    fn transient_signer_never_encodes_its_seed_in_the_identity() {
+        let seed = [0xAA; 32];
+        let identity = RepoIdentity::from_seed(&seed, None);
+        let signature = identity.sign_data(b"disposable test").unwrap();
+        assert!(RepoIdentity::verify_signature(
+            &identity.public_key_hex,
+            b"disposable test",
+            &signature
+        ));
+        let wire = serde_json::to_string(&identity).unwrap();
+        assert!(!wire.contains("private_key_hex"));
+        assert!(!wire.contains(&hex::encode(seed)));
+        assert!(identity
+            .public_identity()
+            .sign_data(b"disposable test")
+            .is_err());
+    }
+
+    #[test]
+    fn loaded_signer_discards_legacy_hex_after_conversion() {
+        let stored = RepoIdentity::generate(None);
+        let message = b"disposable test";
+        let signature = stored.sign_data(message).unwrap();
+        let loaded = stored.into_transient_signer().unwrap();
+        assert!(loaded.private_key_hex.is_none());
+        assert_eq!(loaded.sign_data(message).unwrap(), signature);
     }
 }

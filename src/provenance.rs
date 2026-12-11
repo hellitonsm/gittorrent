@@ -500,7 +500,7 @@ pub mod tests {
             signature: &'a str,
         }
         use sha2::{Digest, Sha256};
-        let id = RepoIdentity::from_seed([7; 32], None);
+        let id = RepoIdentity::from_seed(&[7; 32], None);
         let mut commit = Commit::create_signed(
             &id,
             None,

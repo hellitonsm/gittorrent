@@ -2,9 +2,33 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import desktop
+
+
+class SecretLifetimeTests(unittest.TestCase):
+    def test_reads_password_into_mutable_bytes_and_clears_the_widget(self):
+        field = Mock()
+        field.get.return_value = "disposable é"
+        candidate = desktop.take_password(field)
+        self.assertEqual(candidate, bytearray("disposable é", "utf-8"))
+        field.delete.assert_called_once_with(0, "end")
+        candidate[:] = bytes(len(candidate))
+
+    def test_wipes_retained_password_and_failed_candidate_buffers(self):
+        client = desktop.Desktop.__new__(desktop.Desktop)
+        retained = bytearray(b"disposable retained password")
+        client.secret = retained
+        client.clear_secret()
+        self.assertEqual(retained, bytearray(len(retained)))
+        self.assertFalse(client.secret)
+
+        candidate = bytearray(b"disposable failed password")
+        with patch.object(client, "call", side_effect=ValueError("invalid password")):
+            with self.assertRaises(ValueError):
+                client.call_with_candidate(["profile", "unlock"], candidate)
+        self.assertEqual(candidate, bytearray(len(candidate)))
 
 
 class LauncherTests(unittest.TestCase):

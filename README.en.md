@@ -64,12 +64,14 @@ On first run, the wizard explains the local identity before creating any key fil
 
 1. **Introduction** explains how the key signs projects and lets you generate an identity or restore existing words.
 2. **Recovery words** shows 24 numbered English words that can be written down or saved to a private text file.
-3. **Local protection** offers an optional password. The key is persisted only at this stage, in `~/.p2pgit/desktop/profile.json`.
-4. **Backup** saves a copy of the key file to another directory, preserving the chosen encryption.
+3. **Local protection** requires a password. The encrypted key is persisted only at this stage, in `~/.p2pgit/desktop/profile.json`.
+4. **Backup** saves an encrypted copy of the key file to another directory.
 
-The words use the [BIP-39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki) word list and checksum to encode the 256-bit GitTorrent master key directly; the separate BIP-39 wallet seed derivation step is not used. The optional local password encrypts the file using PBKDF2-HMAC-SHA-256 (600,000 iterations and a random salt) and AES-256-GCM, independently of the words. The same key can be restored into an installation without a profile using the words and a new password.
+The words use the [BIP-39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki) word list and checksum to encode the 256-bit GitTorrent master key directly. The local password encrypts the file using PBKDF2-HMAC-SHA-256 (600,000 iterations and a random salt) and AES-256-GCM, independently of the words. The same key can be restored into an installation without a profile using the words and a new password.
 
 A words file contains the unencrypted key. Keep it private and offline. Export refuses to replace existing files and requires a destination outside repository directories to prevent secrets from entering commits. Also back up each project's `.p2pgit` directory, which contains identifiers needed to restore addresses and signatures. Existing profiles can display words and export backups under **Identidade e chave**. Individual keys for repositories created with `init` remain in those repositories and need separate backups.
+
+`init` encrypts the signing key with a repository password. Signing commands prompt without echo on a terminal or accept the password through standard input. `status` uses public metadata. To encrypt an existing plaintext key, use `p2pgit profile protect` for the local profile or `p2pgit profile protect-repository` in the repository. The migration preserves the key, address, and history.
 
 1. Under **Novo repositório**, choose a parent directory and a project name. Each repository gets its own address.
 2. Edit files, enter a message, and click **Fazer commit** to sign the current state.

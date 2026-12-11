@@ -2,10 +2,12 @@ import { parseArgs } from "node:util";
 import { access } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { Backend, resolveBackend } from "./backend";
+import { BodyTooLarge, PRIVATE_MEDIA, readPrivateBytes } from "./secret";
 
-interface Session { csrf: string; secret?: string; touched: number }
+interface Session { csrf: string; secret?: Uint8Array; touched: number }
 const SESSION_TTL = 12 * 60 * 60 * 1000;
 const MAX_BODY = 16384;
+const encoder = new TextEncoder();
 const cookieName = "gittorrent_session";
 const securityHeaders = {
   "Cache-Control": "no-store",
@@ -14,12 +16,17 @@ const securityHeaders = {
   "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
 };
 
-export function createApp(backend: Backend, port: number, javascript: string | (() => Promise<string>)) {
+function clearSessionSecret(session: Session) {
+  session.secret?.fill(0);
+  session.secret = undefined;
+}
+
+export function createApp(backend: Backend, port: number, javascript: string | (() => Promise<string>), now = Date.now) {
   const sessions = new Map<string, Session>();
   let busy = false;
   const expire = () => {
-    for (const [id, session] of sessions) if (Date.now() - session.touched > SESSION_TTL) {
-      session.secret = undefined;
+    for (const [id, session] of sessions) if (now() - session.touched > SESSION_TTL) {
+      clearSessionSecret(session);
       sessions.delete(id);
       void backend.stopNode(id);
     }
@@ -35,26 +42,76 @@ export function createApp(backend: Backend, port: number, javascript: string | (
     return value;
   };
 
+  async function recoveryInput(command: "check-words" | "restore", mnemonic: string, password?: string) {
+    const input = encoder.encode(JSON.stringify({ mnemonic, password }));
+    try { return await backend.run(["profile", command], undefined, input); }
+    finally { input.fill(0); }
+  }
+
+  async function installSecret(session: Session, sid: string, secret: Uint8Array, operation: () => Promise<void>) {
+    let installed = false;
+    try {
+      await operation();
+      if (sessions.get(sid) !== session) throw new Error("Sessão encerrada.");
+      clearSessionSecret(session);
+      session.secret = secret;
+      installed = true;
+      return { ok: true };
+    } finally { if (!installed) secret.fill(0); }
+  }
+
+  async function privateRequest(route: string, bytes: Uint8Array, session: Session, sid: string) {
+    if (route === "/api/profile/unlock" || route === "/api/profile/restore") {
+      const restore = route.endsWith("/restore");
+      const length = restore ? (bytes[0] << 8) | bytes[1] : bytes.length;
+      if (length < 1 || length > 4096 || (restore && (bytes.length <= length + 2 || bytes.length > 8192))) {
+        throw new Error("Dados de identidade inválidos.");
+      }
+      const secret = restore ? bytes.slice(2, 2 + length) : bytes.slice();
+      return json(await installSecret(session, sid, secret, async () => {
+        if (secret.includes(0) || secret.at(-1) === 10) throw new Error("Senha inválida.");
+        if (restore) {
+          await backend.run(["profile", "restore", "--raw"], undefined, bytes);
+          backend.log("Identidade local configurada.");
+        } else {
+          await backend.run(["profile", "unlock"], undefined, secret);
+        }
+      }));
+    }
+    const command = route === "/api/profile/generate" ? "generate"
+      : route === "/api/profile/check-words" ? "check-words"
+      : route === "/api/profile/mnemonic" ? "mnemonic" : undefined;
+    if (!command) return json({ error: "Operação desconhecida." }, 404);
+    if (command === "mnemonic" && !(await backend.profile(session.secret)).unlocked) {
+      throw new Error("Desbloqueie sua identidade para continuar.");
+    }
+    const words = await backend.privateWords(command, command === "mnemonic" ? session.secret : bytes);
+    try {
+      // Fetch takes its own copy. The application never turns the words into a string.
+      return new Response(words, { headers: { ...securityHeaders, "Content-Type": PRIVATE_MEDIA } });
+    } finally { words.fill(0); }
+  }
+
   async function mutate(route: string, body: Record<string, unknown>, session: Session, sid: string) {
     if (route === "/api/profile/generate") return JSON.parse(await backend.run(["profile", "generate"]));
-    if (route === "/api/profile/check-words") return JSON.parse(await backend.run(["profile", "check-words"], undefined,
-      JSON.stringify({ mnemonic: text(body, "mnemonic") })));
-    if (route === "/api/profile/restore") {
-      const password = text(body, "password", true);
-      await backend.run(["profile", "restore"], undefined, JSON.stringify({ mnemonic: text(body, "mnemonic"), password: password || null }));
-      session.secret = password;
-      backend.log("Identidade local configurada.");
-      return { ok: true };
+    if (route === "/api/profile/check-words") {
+      return JSON.parse(await recoveryInput("check-words", text(body, "mnemonic")));
     }
-    if (route === "/api/profile/unlock") {
+    if (route === "/api/profile/restore" || route === "/api/profile/unlock") {
       const password = text(body, "password");
-      await backend.run(["profile", "unlock"], undefined, password);
-      session.secret = password;
-      return { ok: true };
+      const privateBytes = encoder.encode(password);
+      return installSecret(session, sid, privateBytes, async () => {
+        if (route === "/api/profile/restore") {
+          await recoveryInput("restore", text(body, "mnemonic"), password);
+          backend.log("Identidade local configurada.");
+        } else {
+          await backend.run(["profile", "unlock"], undefined, privateBytes);
+        }
+      });
     }
     if (route === "/api/profile/lock") {
+      clearSessionSecret(session);
       await backend.stopNode(sid);
-      session.secret = undefined;
       return { ok: true };
     }
     const profile = await backend.profile(session.secret);
@@ -110,7 +167,7 @@ export function createApp(backend: Backend, port: number, javascript: string | (
       return { output, path: out };
     }
     if (route === "/api/node/start") {
-      await backend.startNode(text(body, "id"), sid, session.secret ?? "");
+      await backend.startNode(text(body, "id"), sid, session.secret);
       return { ok: true };
     }
     if (route === "/api/verify") {
@@ -124,7 +181,7 @@ export function createApp(backend: Backend, port: number, javascript: string | (
   return {
     async close() {
       clearInterval(timer);
-      for (const session of sessions.values()) session.secret = undefined;
+      for (const session of sessions.values()) clearSessionSecret(session);
       sessions.clear();
       await backend.stopNode();
     },
@@ -148,11 +205,11 @@ export function createApp(backend: Backend, port: number, javascript: string | (
       if (!session && request.method === "GET" && url.pathname === "/api/state") {
         if (sessions.size >= 32) return json({ error: "Muitas sessões abertas. Aguarde ou reinicie o servidor." }, 429);
         sid = crypto.randomUUID();
-        session = { csrf: crypto.randomUUID(), touched: Date.now() };
+        session = { csrf: crypto.randomUUID(), touched: now() };
         sessions.set(sid, session);
       }
       if (!session || !sid) return json({ error: "Sessão expirada. Recarregue a página." }, 401);
-      session.touched = Date.now();
+      session.touched = now();
       try {
         if (request.method === "GET" && url.pathname === "/api/state") {
           let profile = null, profileError;
@@ -165,23 +222,25 @@ export function createApp(backend: Backend, port: number, javascript: string | (
         if (request.method === "GET" && url.pathname === "/api/history") return json(await backend.history(url.searchParams.get("id") ?? ""));
         if (request.method !== "POST") return json({ error: "Rota não encontrada." }, 404);
         if (request.headers.get("x-csrf-token") !== session.csrf) return json({ error: "Token de sessão inválido. Recarregue a página." }, 403);
-        if (!request.headers.get("content-type")?.startsWith("application/json")) return json({ error: "Envie JSON." }, 415);
-        const reader = request.body?.getReader();
-        if (!reader) return json({ error: "Corpo obrigatório." }, 400);
-        const chunks: Uint8Array[] = []; let length = 0;
-        while (true) {
-          const { value, done } = await reader.read(); if (done) break;
-          length += value.length;
-          if (length > MAX_BODY) { await reader.cancel(); return json({ error: "Dados excedem o limite de 16 KB." }, 413); }
-          chunks.push(value);
-        }
-        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "JSON inválido." }, 400);
-        if (busy) return json({ error: "Outra operação está em andamento. Aguarde." }, 409);
-        busy = true;
-        try { return json(await mutate(url.pathname, body, session, sid)); }
-        finally { busy = false; }
+        const contentType = request.headers.get("content-type")?.split(";", 1)[0].trim();
+        const raw = contentType === PRIVATE_MEDIA;
+        if (!raw && contentType !== "application/json") return json({ error: "Tipo de dados não aceito." }, 415);
+        if (!request.body && !raw) return json({ error: "Corpo obrigatório." }, 400);
+        const bytes = request.body ? await readPrivateBytes(request.body, MAX_BODY) : new Uint8Array();
+        try {
+          if (busy) return json({ error: "Outra operação está em andamento. Aguarde." }, 409);
+          busy = true;
+          try {
+            if (raw) return await privateRequest(url.pathname, bytes, session, sid);
+            const body = JSON.parse(new TextDecoder().decode(bytes));
+            bytes.fill(0);
+            if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "JSON inválido." }, 400);
+            try { return json(await mutate(url.pathname, body, session, sid)); }
+            finally { delete body.password; delete body.mnemonic; }
+          } finally { busy = false; }
+        } finally { bytes.fill(0); }
       } catch (error) {
+        if (error instanceof BodyTooLarge) return json({ error: "Dados excedem o limite de 16 KB." }, 413);
         // Secrets and recovery command outputs never enter the activity log.
         return json({ error: (error as Error).message }, 400);
       }

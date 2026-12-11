@@ -635,7 +635,7 @@ async fn write_frame<S: AsyncWrite + Unpin, T: Serialize + Sync>(
 async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     store: Arc<Mutex<RegistryState>>,
-    identity: RepoIdentity,
+    identity: &RepoIdentity,
 ) -> anyhow::Result<()> {
     let frame = tokio::time::timeout(IO_TIMEOUT, read_frame(&mut stream)).await??;
     let request: RegistryRequest = serde_json::from_slice(&frame)?;
@@ -678,7 +678,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
 
-    let response = RegistryResponse::sign(request.nonce, result, &identity)?;
+    let response = RegistryResponse::sign(request.nonce, result, identity)?;
     write_frame(&mut stream, &response).await?;
     Ok(())
 }
@@ -711,6 +711,7 @@ where
     F: std::future::Future<Output = ()>,
 {
     let store = Arc::new(Mutex::new(RegistryState::new(store_path)));
+    let identity = Arc::new(identity.into_transient_signer()?);
     let permits = Arc::new(Semaphore::new(128));
     let mut connections = tokio::task::JoinSet::new();
     tokio::pin!(shutdown);
@@ -732,18 +733,18 @@ where
             continue;
         };
         let store = Arc::clone(&store);
-        let identity = identity.clone();
+        let identity = Arc::clone(&identity);
         let tls_acceptor = tls_acceptor.clone();
         connections.spawn(async move {
             let _permit = permit;
             let result = if let Some(acceptor) = tls_acceptor {
                 match tokio::time::timeout(IO_TIMEOUT, acceptor.accept(stream)).await {
-                    Ok(Ok(stream)) => handle_connection(stream, store, identity).await,
+                    Ok(Ok(stream)) => handle_connection(stream, store, &identity).await,
                     Ok(Err(error)) => Err(error.into()),
                     Err(_) => Err(anyhow!("tempo esgotado durante handshake TLS")),
                 }
             } else {
-                handle_connection(stream, store, identity).await
+                handle_connection(stream, store, &identity).await
             };
             if let Err(error) = result {
                 eprintln!("[registry] solicitação rejeitada: {error}");
@@ -855,7 +856,8 @@ fn load_or_create_registry_identity(data_dir: &Path) -> anyhow::Result<RepoIdent
         crate::fsutil::read_private_json(&identity_path)?
     } else {
         let identity = RepoIdentity::generate(None);
-        atomic_write(&identity_path, &serde_json::to_vec_pretty(&identity)?)?;
+        let encoded = zeroize::Zeroizing::new(serde_json::to_vec_pretty(&identity)?);
+        atomic_write(&identity_path, &encoded)?;
         restrict_owner_readwrite(&identity_path)?;
         identity
     };

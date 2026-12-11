@@ -39,7 +39,7 @@ O backend é encontrado automaticamente em `target/debug`, `target/release` ou n
 - Navegação por pastas e arquivos do último snapshot; prévia segura e simplificada de `README.md`, sem executar HTML.
 - Histórico do grafo (incluindo pais de merges), até 100 commits por consulta.
 - Commits assinados, forks de pastas/bundles/endereços P2P e criação de PRs assinados em arquivos novos.
-- Identidade compartilhada com a GUI Go: geração e restauração das 24 palavras, proteção opcional por senha, desbloqueio por sessão, recuperação e backup da chave.
+- Identidade compartilhada com a GUI Go: geração e restauração das 24 palavras, cifragem obrigatória por senha, desbloqueio por sessão, recuperação e backup da chave.
 - Início e parada de um nó DHT por servidor, saída do processo na aba Atividade e verificação da cadeia pelo backend Rust.
 - Layout responsivo, atalhos de busca (`/`) e navegação por teclado.
 
@@ -50,6 +50,8 @@ Se o backend foi compilado sem `--features network`, as operações locais conti
 ## Dados locais e sessão
 
 O perfil permanece em `~/.p2pgit/desktop/profile.json`, usando os mecanismos existentes no Rust. A lista de projetos fica em `~/.p2pgit/web/repositories.json`, separada das preferências da GUI Go. Palavras e senhas não são incluídas nessa lista nem no registro de atividade. A senha desbloqueada permanece na memória do servidor, associada à sessão do navegador, por até 12 horas de inatividade; bloquear a identidade também encerra o nó iniciado por essa sessão.
+
+A interface envia senhas e palavras de recuperação em buffers binários. O servidor encaminha os bytes pela entrada padrão da CLI e zera seus buffers temporários. No navegador, o formulário apaga os campos privados ao enviar, e o diálogo remove as palavras e zera o buffer da frase ao fechar. O transporte HTTP e os controles do navegador ainda podem manter cópias internas.
 
 A aplicação escuta exclusivamente em `127.0.0.1`, valida Host e Origin e protege escritas com cookie `HttpOnly`/`SameSite=Strict` e token CSRF. Ela é uma ferramenta local para o usuário da máquina, sem autenticação para hospedagem pública ou uso compartilhado. Não exponha esta porta por proxy ou túnel público.
 

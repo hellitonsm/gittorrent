@@ -76,8 +76,8 @@ qualquer arquivo de chave:
 
 1. **Introdução** explica como a chave assina os projetos e permite gerar uma identidade ou restaurar palavras existentes.
 2. **Palavras de recuperação** mostra 24 palavras em inglês, numeradas. É possível anotar ou salvar um arquivo de texto privado.
-3. **Proteção local** permite escolher uma senha opcional. A chave só é persistida nesta etapa, em `~/.p2pgit/desktop/profile.json`.
-4. **Backup** permite salvar uma cópia do arquivo da chave em outra pasta, preservando a criptografia escolhida.
+3. **Proteção local** exige uma senha. A chave só é persistida nesta etapa, cifrada em `~/.p2pgit/desktop/profile.json`.
+4. **Backup** permite salvar uma cópia cifrada do arquivo da chave em outra pasta.
 
 As palavras usam a lista e o checksum do
 [BIP-39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki), codificando
@@ -94,7 +94,14 @@ Preserve também a pasta `.p2pgit` de cada projeto, que contém os identificador
 necessários para restaurar seus endereços e assinaturas. Em **Identidade e chave**,
 perfis existentes também podem mostrar as palavras e exportar backups. As chaves
 individuais de repositórios criados com `init` continuam nos próprios projetos e
-precisam de backup separado.
+precisam de backup separado. O `init` cifra a chave de assinatura com a senha
+do repositório. Comandos de assinatura pedem a senha sem eco no terminal ou a
+recebem pela entrada padrão. A consulta `status` usa os metadados públicos.
+
+Para cifrar uma chave antiga em claro, use `p2pgit profile protect` no perfil
+ou `p2pgit profile protect-repository` na pasta do repositório inicializado.
+A migração preserva a chave, o endereço e o histórico. Cópias antigas continuam
+com o formato que tinham quando foram criadas.
 
 1. Em **Novo repositório**, escolha a pasta pai e dê um nome ao projeto. Cada repositório recebe seu próprio endereço.
 2. Edite os arquivos na pasta criada, informe a mensagem e clique em **Fazer commit** para assinar o estado atual.
@@ -113,7 +120,7 @@ precisam de backup separado.
 | `p2pgit server transfer --registry <host:porta> --registry-key <hex> --new-identity <identity.json> --recovery-key <arquivo-offline> --name <nome>` | Transfere o nome com assinaturas do proprietário atual e da nova identidade. |
 | `p2pgit server status` | Exibe o nome central e o endereço `.p2pgit` configurados no diretório atual. |
 | `p2pgit registry resolve <nome> --registry <host:porta> --registry-key <hex> [--registry-ca <ca.pem>] [--registry-tls]` | Resolve um nome usando TLS remoto e valida certificado, hostname e assinatura. |
-| `p2pgit init --alias <nome>` | Cria o repositório, gera chave pública/privada, endereço `.p2pgit`, os manifests `.binary` e `.p2pdeps`, e registra o alias. |
+| `p2pgit init --alias <nome>` | Cria o repositório, cifra a chave privada com senha, cria os manifests e registra o alias. |
 | `p2pgit new <pasta-nova>` | Cria um repositório com identidade derivada do perfil e declaração de criação assinada. |
 | `p2pgit fork <pasta\|commit.json\|endereço> --out <pasta-nova>` | Valida a cadeia da origem e cria identidade, declaração e commit inicial assinados, vinculados à base. Aceita pasta, bundle exportado ou endereço P2P. |
 | `p2pgit register-alias <alias> [--namespace open.p2pgit] [--bootstrap <addr>...] [--relay <multiaddr>...]` | Cria e assina um registro de alias (BEP-44 style); com a feature `network`, publica na DHT. |

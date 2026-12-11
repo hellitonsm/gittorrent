@@ -62,6 +62,8 @@ function Grant-ServicePaths {
 
     if ($Kind -eq "registry") {
         Invoke-Icacls $settings.working_dir "(RX)"
+        # Opening the existing registry identity uses a directory handle to its state folder's parent.
+        Invoke-Icacls (Split-Path -Parent $dataDirectory) "(RX)"
         if ($settings.tls_key) {
             if (-not (Test-Path -LiteralPath $settings.tls_key -PathType Leaf)) {
                 throw "TLS key does not exist: $($settings.tls_key)"
@@ -101,9 +103,9 @@ switch ($Action) {
         $exePath = (Resolve-Path $Binary).Path
         $configPath = (Resolve-Path $Config).Path
         $binPath = "`"$exePath`" service host --config `"$configPath`""
-        & sc.exe create $serviceName "binPath= $binPath" "start= auto" "DisplayName= p2pgit $Kind" "obj= $serviceAccount"
+        & sc.exe create $serviceName 'binPath=' $binPath 'start=' 'auto' 'DisplayName=' "p2pgit $Kind" 'obj=' $serviceAccount
         if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed with exit code $LASTEXITCODE" }
-        & sc.exe failure $serviceName "reset= 60" "actions= restart/5000/restart/5000/restart/5000"
+        & sc.exe failure $serviceName 'reset=' '60' 'actions=' 'restart/5000/restart/5000/restart/5000'
         if ($LASTEXITCODE -ne 0) { throw "sc.exe failure configuration failed with exit code $LASTEXITCODE" }
         Grant-ServicePaths $configPath $exePath
         & sc.exe start $serviceName

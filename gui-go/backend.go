@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,10 +11,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 type backend struct{ binary string }
@@ -187,88 +186,46 @@ func (r repository) state() string {
 // Mnemonics travel only over private pipes. Callers must never append these
 // responses or input payloads to the activity log or application preferences.
 func (b backend) words(ctx context.Context, input []byte, command string) ([]byte, error) {
-	output, err := b.run(ctx, "", input, "profile", command)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, b.binary, "profile", command, "--raw")
+	cmd.Stdin = bytes.NewReader(input)
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
 	}
-	var response struct {
-		Mnemonic string `json:"mnemonic"`
+	if err = cmd.Start(); err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal([]byte(output), &response); err != nil {
-		return nil, fmt.Errorf("resposta de recuperação inválida")
+	output := make([]byte, 24*9+1)
+	length, readErr := io.ReadFull(stdout, output)
+	_ = stdout.Close()
+	waitErr := cmd.Wait()
+	if waitErr != nil || readErr != io.ErrUnexpectedEOF {
+		clear(output)
+		return nil, fmt.Errorf("não foi possível obter as palavras de recuperação")
 	}
-	if len(strings.Fields(response.Mnemonic)) != 24 {
+	words := output[:length]
+	for _, b := range words {
+		if b != ' ' && (b < 'a' || b > 'z') {
+			clear(output)
+			return nil, fmt.Errorf("resposta de recuperação inválida")
+		}
+	}
+	if len(bytes.Fields(words)) != 24 {
+		clear(output)
 		return nil, fmt.Errorf("esperadas 24 palavras de recuperação")
 	}
-	return []byte(response.Mnemonic), nil
+	return words, nil
 }
 
-// secretBytes implements json.Marshaler without converting secrets to string.
-type secretBytes []byte
-
-func (s secretBytes) MarshalJSON() ([]byte, error) {
-	return appendJSONString(nil, s), nil
-}
-
-func appendJSONString(dst, src []byte) []byte {
-	dst = append(dst, '"')
-	for len(src) > 0 {
-		r, size := utf8.DecodeRune(src)
-		if r == utf8.RuneError && size == 1 {
-			dst = append(dst, `\ufffd`...)
-			src = src[size:]
-			continue
-		}
-		switch r {
-		case '"', '\\':
-			dst = append(dst, '\\', byte(r))
-		case '\b':
-			dst = append(dst, `\b`...)
-		case '\f':
-			dst = append(dst, `\f`...)
-		case '\n':
-			dst = append(dst, `\n`...)
-		case '\r':
-			dst = append(dst, `\r`...)
-		case '\t':
-			dst = append(dst, `\t`...)
-		default:
-			if r < 0x20 {
-				dst = append(dst, `\u00`...)
-				dst = strconv.AppendUint(dst, uint64(r), 16)
-				if r < 0x10 {
-					// AppendUint emits one hex digit; JSON \u00 needs two.
-					// Rebuild the suffix with a leading zero.
-					dst = dst[:len(dst)-1]
-					dst = append(dst, '0', "0123456789abcdef"[r])
-				}
-			} else {
-				dst = append(dst, src[:size]...)
-			}
-		}
-		src = src[size:]
+func recoveryPayload(words, password []byte) ([]byte, error) {
+	if len(words) == 0 || len(password) == 0 || len(password) > 4096 || 2+len(words)+len(password) > 8192 {
+		return nil, fmt.Errorf("Dados de recuperação inválidos ou acima do limite.")
 	}
-	return append(dst, '"')
-}
-
-func recoveryPayload(words, password []byte, encrypt bool) ([]byte, error) {
-	var protection *secretBytes
-	if encrypt {
-		p := secretBytes(password)
-		protection = &p
-	}
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	err := enc.Encode(struct {
-		Mnemonic secretBytes  `json:"mnemonic"`
-		Password *secretBytes `json:"password"`
-	}{secretBytes(words), protection})
-	if err != nil {
-		clear(buf.Bytes())
-		return nil, err
-	}
-	out := append([]byte(nil), buf.Bytes()...)
-	clear(buf.Bytes())
-	return out, nil
+	payload := make([]byte, 2+len(password)+len(words))
+	binary.BigEndian.PutUint16(payload, uint16(len(password)))
+	copy(payload[2:], password)
+	copy(payload[2+len(password):], words)
+	return payload, nil
 }

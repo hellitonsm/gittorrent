@@ -46,10 +46,12 @@ func newDesktop(app fyne.App, window fyne.Window, b backend) *desktop {
 	return &desktop{app: app, window: window, backend: b, ctx: ctx, cancel: cancel, footer: widget.NewLabel("Backend local pronto"), identity: widget.NewLabel("Verificando identidade…"), counts: widget.NewLabel(""), nodeLabel: widget.NewLabel("Nó DHT parado"), details: container.NewStack()}
 }
 func (d *desktop) clearSecret() {
-	for i := range d.secret {
-		d.secret[i] = 0
-	}
+	clear(d.secret)
 	d.secret = nil
+}
+func (d *desktop) replaceSecret(secret []byte) {
+	d.clearSecret()
+	d.secret = secret
 }
 func (d *desktop) appendLog(text string) {
 	if text == "" {

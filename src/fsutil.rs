@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(windows)]
 use std::sync::OnceLock;
+use zeroize::Zeroizing;
 
 static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
@@ -237,6 +238,22 @@ pub fn restrict_service_config_directory(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Reads into one erasable allocation, including the byte used to detect overflow.
+pub fn read_secret(mut reader: impl Read, limit: usize) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut bytes = Zeroizing::new(vec![0; limit + 1]);
+    let mut length = 0;
+    while length < bytes.len() {
+        match reader.read(&mut bytes[length..]) {
+            Ok(0) => break,
+            Ok(count) => length += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    bytes.truncate(length);
+    Ok(bytes)
+}
+
 pub fn read_private_json<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
     use cap_fs_ext::OpenOptionsFollowExt;
     const MAX_PRIVATE_JSON_BYTES: u64 = 8 * 1024 * 1024;
@@ -255,12 +272,15 @@ pub fn read_private_json<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> 
     options.read(true).follow(cap_fs_ext::FollowSymlinks::No);
     let file = dir.open_with(file_name, &options)?.into_std();
     restrict_owner_readwrite_open_file(path, &file)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_PRIVATE_JSON_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_PRIVATE_JSON_BYTES {
+    let length = file.metadata()?.len();
+    if length > MAX_PRIVATE_JSON_BYTES {
         anyhow::bail!("arquivo privado excede {MAX_PRIVATE_JSON_BYTES} bytes");
     }
+    let bytes = read_secret(file, usize::try_from(length)?)?;
+    anyhow::ensure!(
+        bytes.len() as u64 == length,
+        "arquivo privado mudou durante a leitura"
+    );
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -318,6 +338,7 @@ mod windows_acl {
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
     const RESTRICTED_OWNER_DACL: &str = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)";
+    const RESTRICTED_DIRECTORY_DACL: &str = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
     const CREATE_NEW: u32 = 1;
@@ -431,7 +452,6 @@ mod windows_acl {
             }
         }
         // SAFETY: the string is valid for `length` UTF-16 code units.
-        // SAFETY: the string is valid for `length` UTF-16 code units.
         let sid_result =
             String::from_utf16(unsafe { std::slice::from_raw_parts(string_sid, length) });
         // SAFETY: memory was allocated by a Windows LocalAlloc API.
@@ -455,6 +475,10 @@ mod windows_acl {
             || RESTRICTED_OWNER_DACL.to_owned(),
             |sid| format!("{RESTRICTED_OWNER_DACL}(A;;{service_access};;;{sid})"),
         );
+        convert_descriptor(&descriptor_text)
+    }
+
+    fn convert_descriptor(descriptor_text: &str) -> io::Result<*mut c_void> {
         let text: Vec<u16> = descriptor_text.encode_utf16().chain(Some(0)).collect();
         let mut descriptor = ptr::null_mut();
         // SAFETY: text is NUL-terminated UTF-16 and descriptor is a valid output pointer.
@@ -538,7 +562,12 @@ mod windows_acl {
     }
 
     pub fn restrict_directory(path: &Path) -> io::Result<()> {
-        let descriptor = restricted_descriptor("FA")?;
+        let owner_dacl = RESTRICTED_DIRECTORY_DACL;
+        let dacl = match service_sid()? {
+            Some(sid) => format!("{owner_dacl}(A;OICI;FA;;;{sid})"),
+            None => owner_dacl.to_owned(),
+        };
+        let descriptor = convert_descriptor(&dacl)?;
         apply_descriptor(path, descriptor)
     }
 }
@@ -547,6 +576,26 @@ mod windows_acl {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn secret_reader_reuses_one_allocation_and_detects_overflow() {
+        #[derive(Default)]
+        struct Fragmented {
+            base: Option<usize>,
+            offset: usize,
+        }
+        impl Read for Fragmented {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                let base = *self.base.get_or_insert(output.as_ptr() as usize);
+                assert_eq!(output.as_ptr() as usize, base + self.offset);
+                output[0] = b'x';
+                self.offset += 1;
+                Ok(1)
+            }
+        }
+        let bytes = read_secret(Fragmented::default(), 3);
+        assert_eq!(&*bytes.unwrap(), b"xxxx");
+    }
 
     fn scratch() -> std::path::PathBuf {
         for _ in 0..10 {
