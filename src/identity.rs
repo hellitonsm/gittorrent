@@ -30,7 +30,7 @@ impl fmt::Debug for RepoIdentity {
             )
             .field("onion_like_address", &self.onion_like_address)
             .field("alias", &self.alias)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

@@ -3763,7 +3763,8 @@ mod tests {
 
         let (listed, incomplete) = read_pr_index_merged(&mut publisher, &key).await.unwrap();
         assert_eq!(listed.len(), MAX_INDEX_ROOT_CANDIDATES);
-        assert!(listed.contains(&healthy_id));
+        // This query may be incomplete and return only the oversized bundle.
+        // Candidate priority is covered by the deterministic expansion test.
         assert!(!listed.contains(&omitted_pr));
         assert!(incomplete > 0);
         let error = read_pr_index_for_write(&mut publisher, &key)
@@ -3776,11 +3777,30 @@ mod tests {
             .await
             .is_err());
 
-        let (_, first_local, _) = first.get_record_candidates(&key).await.unwrap();
-        let (_, second_local, _) = second.get_record_candidates(&key).await.unwrap();
-        assert!(first_local.contains(&bundle));
-        assert!(second_local.contains(&healthy));
-        assert!(first.get_record(&shard_key).await.unwrap().is_some());
+        assert_rejected_write_preserves_sources(
+            &mut first,
+            &mut second,
+            &key,
+            &bundle,
+            &healthy,
+            &shard_key,
+        )
+        .await;
+    }
+
+    async fn assert_rejected_write_preserves_sources(
+        first: &mut P2pNode,
+        second: &mut P2pNode,
+        key: &str,
+        bundle: &[u8],
+        healthy: &[u8],
+        shard_key: &str,
+    ) {
+        let (_, first_local, _) = first.get_record_candidates(key).await.unwrap();
+        let (_, second_local, _) = second.get_record_candidates(key).await.unwrap();
+        assert!(first_local.iter().any(|record| record == bundle));
+        assert!(second_local.iter().any(|record| record == healthy));
+        assert!(first.get_record(shard_key).await.unwrap().is_some());
     }
 
     #[tokio::test]

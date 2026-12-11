@@ -571,13 +571,13 @@ fn read_existing_with_mode(
 }
 
 #[cfg(unix)]
-fn capture_mode(file: &cap_std::fs::File) -> Option<u32> {
+const fn capture_mode(file: &cap_std::fs::File) -> Option<u32> {
     use cap_std::fs::PermissionsExt;
     file.metadata().ok().map(|m| m.permissions().mode())
 }
 
 #[cfg(not(unix))]
-fn capture_mode(file: &cap_std::fs::File) -> Option<u32> {
+const fn capture_mode(file: &cap_std::fs::File) -> Option<u32> {
     let _ = file;
     None
 }

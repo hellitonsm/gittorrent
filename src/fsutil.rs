@@ -246,7 +246,7 @@ pub fn read_secret(mut reader: impl Read, limit: usize) -> io::Result<Zeroizing<
         match reader.read(&mut bytes[length..]) {
             Ok(0) => break,
             Ok(count) => length += count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
     }
@@ -563,10 +563,10 @@ mod windows_acl {
 
     pub fn restrict_directory(path: &Path) -> io::Result<()> {
         let owner_dacl = RESTRICTED_DIRECTORY_DACL;
-        let dacl = match service_sid()? {
-            Some(sid) => format!("{owner_dacl}(A;OICI;FA;;;{sid})"),
-            None => owner_dacl.to_owned(),
-        };
+        let dacl = service_sid()?.map_or_else(
+            || owner_dacl.to_owned(),
+            |sid| format!("{owner_dacl}(A;OICI;FA;;;{sid})"),
+        );
         let descriptor = convert_descriptor(&dacl)?;
         apply_descriptor(path, descriptor)
     }

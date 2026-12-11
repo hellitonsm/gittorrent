@@ -327,29 +327,25 @@ pub fn sync_directory_ambient(root_path: &Path, relative: &str) -> anyhow::Resul
             }
         }
     }
+    #[cfg(unix)]
     sync_directory_handle(&current)?;
+    #[cfg(not(unix))]
+    sync_directory_handle(&current);
     Ok(())
 }
 
 /// Abre um diretório e faz `fsync` do handle para persistir entradas criadas
 /// por `rename`. No Windows, a API de arquivos não oferece uma forma confiável
 /// de descarregar handles de diretório, então essa etapa é omitida.
+#[cfg(unix)]
 fn sync_directory_handle(path: &Path) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        let file = fs::File::open(path)?;
-        file.sync_all()?;
-    }
-    #[cfg(windows)]
-    {
-        let _ = path;
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = path;
-    }
+    let file = fs::File::open(path)?;
+    file.sync_all()?;
     Ok(())
 }
+
+#[cfg(not(unix))]
+const fn sync_directory_handle(_path: &Path) {}
 
 /// Sincroniza a raiz e todos os diretórios ascendentes até o destino.
 pub fn sync_directory_chain_ambient(root_path: &Path, relative: &str) -> anyhow::Result<()> {

@@ -1623,6 +1623,17 @@ fn mount_resolved_dependency(
 }
 
 #[cfg(feature = "network")]
+fn dependency_mount_path(prefix: &Path, dependency_path: &str) -> (PathBuf, String) {
+    let mount_path = prefix.join(dependency_path);
+    let mount_path_text = mount_path
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    (mount_path, mount_path_text)
+}
+
+#[cfg(feature = "network")]
 async fn mount_dependencies(
     head: &Commit,
     root: &Dir,
@@ -1635,12 +1646,7 @@ async fn mount_dependencies(
     }
     for dep in &head.linked_repos {
         dep.validate()?;
-        let mount_path = options.prefix.join(&dep.mount_path);
-        let mount_path_text = mount_path
-            .components()
-            .map(|part| part.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
+        let (mount_path, mount_path_text) = dependency_mount_path(options.prefix, &dep.mount_path);
         let canonical_target = RepoIdentity::canonical_address(&dep.target_address_or_alias)
             .unwrap_or_else(|_| dep.target_address_or_alias.clone());
         if context.ancestors.contains(&dep.pinned_commit_hash) {
@@ -3629,6 +3635,43 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[cfg(feature = "network")]
+    fn assert_dependency_mount(
+        directory: &Path,
+        depth: u32,
+        leaf_hash: &str,
+    ) -> anyhow::Result<()> {
+        let lock: Vec<serde_json::Value> =
+            serde_json::from_slice(&fs::read(directory.join(".p2pgit/deps.lock"))?)?;
+        assert!(lock.iter().all(|entry| entry["status"] == "ok"), "{lock:?}");
+        assert_eq!(
+            fs::read_to_string(directory.join("deps/middle/data.txt"))?,
+            "middle pinned revision"
+        );
+        assert_eq!(
+            fs::read_to_string(directory.join("deps/direct/data.txt"))?,
+            "leaf pinned revision"
+        );
+        let nested = directory.join("deps/middle/vendor/leaf");
+        if depth == 1 {
+            assert!(!nested.exists());
+            assert_eq!(lock.len(), 2);
+        } else {
+            assert_eq!(
+                fs::read_to_string(nested.join("data.txt"))?,
+                "leaf pinned revision"
+            );
+            assert_eq!(
+                fs::read_to_string(nested.join(HEAD_FILE))?.trim(),
+                leaf_hash
+            );
+            assert_eq!(lock.len(), 3);
+            assert_eq!(lock[1]["mount_path"], "deps/middle/vendor/leaf");
+            assert_eq!(lock[1]["pinned_commit_hash"], leaf_hash);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "network")]
     #[tokio::test]
     async fn recursively_mounts_pinned_dependencies_from_dht() -> anyhow::Result<()> {
         fn signed(
@@ -3705,34 +3748,7 @@ mod tests {
                 depth,
             )
             .await?;
-            let lock: Vec<serde_json::Value> =
-                serde_json::from_slice(&fs::read(directory.join(".p2pgit/deps.lock"))?)?;
-            assert!(lock.iter().all(|entry| entry["status"] == "ok"), "{lock:?}");
-            assert_eq!(
-                fs::read_to_string(directory.join("deps/middle/data.txt"))?,
-                "middle pinned revision"
-            );
-            assert_eq!(
-                fs::read_to_string(directory.join("deps/direct/data.txt"))?,
-                "leaf pinned revision"
-            );
-            let nested = directory.join("deps/middle/vendor/leaf");
-            if depth == 1 {
-                assert!(!nested.exists());
-                assert_eq!(lock.len(), 2);
-            } else {
-                assert_eq!(
-                    fs::read_to_string(nested.join("data.txt"))?,
-                    "leaf pinned revision"
-                );
-                assert_eq!(
-                    fs::read_to_string(nested.join(HEAD_FILE))?.trim(),
-                    leaf.compute_hash()
-                );
-                assert_eq!(lock.len(), 3);
-                assert_eq!(lock[1]["mount_path"], "deps/middle/vendor/leaf");
-                assert_eq!(lock[1]["pinned_commit_hash"], leaf.compute_hash());
-            }
+            assert_dependency_mount(directory, depth, &leaf.compute_hash())?;
         }
         Ok(())
     }
